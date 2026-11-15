@@ -1,0 +1,147 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Confirmar compra | Mi tienda de ropa</title>
+
+    <link rel="stylesheet" href="{% static 'productos/css/tienda.css' %}">
+</head>
+
+<body>
+
+    <header>
+        <h1>Mi tienda de ropa</h1>
+
+        <a class="carrito-link" href="{% url 'ver_carrito' %}">
+            Volver al carrito
+        </a>
+    </header>
+
+    <main class="pagina-compra">
+
+        <div class="encabezado-compra">
+            <span class="etiqueta-compra">ÚLTIMO PASO</span>
+            <h2>Confirmar compra</h2>
+            <p class="texto-intro">
+                Revisá tu pedido y completá tus datos para finalizar.
+            </p>
+        </div>
+
+        {% for mensaje in messages %}
+        <p class="mensaje">{{ mensaje }}</p>
+        {% endfor %}
+
+        <div class="contenido-compra">
+
+            <section class="panel-compra resumen-compra">
+
+                <div class="titulo-panel-compra">
+                    <span class="numero-panel">01</span>
+                    <div>
+                        <h3>Resumen del pedido</h3>
+                        <p>Estos son los productos que elegiste.</p>
+                    </div>
+                </div>
+
+                <div class="productos-pedido">
+
+                    {% for item in productos_carrito %}
+
+                    <article class="linea-pedido">
+                        <div class="info-linea-pedido">
+                            <strong>{{ item.prenda.nombre }}</strong>
+                            <p>Cantidad: {{ item.cantidad }}</p>
+                        </div>
+
+                        <strong class="precio-linea-pedido">
+                            ${{ item.subtotal }}
+                        </strong>
+                    </article>
+
+                    {% empty %}
+
+                    <p class="pedido-sin-productos">
+                        No hay productos para mostrar.
+                    </p>
+
+                    {% endfor %}
+
+                </div>
+
+                <div class="total-pedido">
+                    <span>Total del pedido</span>
+                    <strong>${{ total }}</strong>
+                </div>
+
+                <p class="nota-compra">
+                    Revisá las cantidades y el importe antes de confirmar.
+                </p>
+
+            </section>
+
+            <section class="panel-compra datos-compra">
+
+                <div class="titulo-panel-compra">
+                    <span class="numero-panel">02</span>
+                    <div>
+                        <h3>Datos del cliente</h3>
+                        <p>Completá los datos para la entrega.</p>
+                    </div>
+                </div>
+
+                <form method="post" action="{% url 'confirmar_compra' %}">
+                    {% csrf_token %}
+
+                    <input type="hidden" name="checkout_token" value="{{ checkout_token }}">
+
+                    <div class="campo-formulario">
+                        <label for="nombre_cliente">Nombre completo</label>
+                        <input type="text" id="nombre_cliente" name="nombre_cliente" maxlength="100" autocomplete="name"
+                            placeholder="Tu nombre y apellido" required>
+                    </div>
+
+                    <div class="campo-formulario">
+                        <label for="email_cliente">Correo electrónico</label>
+                        <input type="email" id="email_cliente" name="email_cliente" maxlength="254" autocomplete="email"
+                            placeholder="nombre@ejemplo.com" required>
+                    </div>
+
+                    <div class="campo-formulario">
+                        <label for="direccion">Dirección de entrega</label>
+                        <input type="text" id="direccion" name="direccion" maxlength="250" autocomplete="street-address"
+                            placeholder="Calle, número, localidad" required>
+                    </div>
+
+                    <button class="boton boton-finalizar" type="submit">
+                        Confirmar pedido
+                        <span aria-hidden="true">→</span>
+                    </button>
+
+                    <p class="aviso-formulario">
+                        Verificá que tus datos sean correctos antes de enviar el pedido.
+                    </p>
+                </form>
+
+            </section>
+
+        </div>
+
+        <p class="enlace-volver">
+            <a href="{% url 'ver_carrito' %}">← Volver al carrito</a>
+        </p>
+
+    </main>
+
+    <footer>
+        <p>Mi tienda de ropa · Gracias por visitarnos</p>
+    </footer>
+
+    {% include "agente_ia/widget_chat.html" %}
+
+</body>
+
+</html>

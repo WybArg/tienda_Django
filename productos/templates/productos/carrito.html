@@ -1,0 +1,150 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Mi carrito | Mi tienda de ropa</title>
+
+    <link rel="stylesheet" href="{% static 'productos/css/tienda.css' %}">
+</head>
+
+<body>
+
+    <header>
+        <h1>Mi tienda de ropa</h1>
+
+        <a class="carrito-link" href="{% url 'lista_prendas' %}">
+            Seguir comprando
+        </a>
+    </header>
+
+    <main class="pagina-carrito">
+
+        <div class="encabezado-carrito">
+            <p class="etiqueta">TU SELECCIÓN</p>
+            <h2>Mi carrito de compras</h2>
+            <p>Revisá tus prendas antes de finalizar el pedido.</p>
+        </div>
+
+        {% for mensaje in messages %}
+        <p class="mensaje">{{ mensaje }}</p>
+        {% endfor %}
+
+        {% if productos_carrito %}
+
+        <div class="lista-carrito">
+
+            {% for item in productos_carrito %}
+
+            <article class="item-carrito">
+
+                <div class="item-carrito-info">
+
+                    <h3>{{ item.prenda.nombre }}</h3>
+
+                    <p class="carrito-precio-unitario">
+                        Precio unitario
+                        <strong>${{ item.prenda.precio }}</strong>
+                    </p>
+
+                    <p class="carrito-subtotal">
+                        Subtotal
+                        <strong>${{ item.subtotal }}</strong>
+                    </p>
+
+                </div>
+
+                <div class="item-carrito-acciones">
+
+                    <form method="post" action="{% url 'actualizar_cantidad' item.prenda.id %}">
+                        {% csrf_token %}
+
+                        <label for="cantidad-{{ item.prenda.id }}">
+                            Cantidad
+                        </label>
+
+                        <div class="control-cantidad">
+                            <input type="number" id="cantidad-{{ item.prenda.id }}" name="cantidad"
+                                value="{{ item.cantidad }}" min="1" max="{{ item.prenda.stock }}" required>
+
+                            <button class="boton" type="submit">
+                                Actualizar
+                            </button>
+                        </div>
+                    </form>
+
+                    <form method="post" action="{% url 'eliminar_del_carrito' item.prenda.id %}" class="form-eliminar">
+                        {% csrf_token %}
+
+                        <button class="boton boton-secundario" type="submit">
+                            Eliminar prenda
+                        </button>
+                    </form>
+
+                </div>
+
+            </article>
+
+            {% endfor %}
+
+        </div>
+
+        <section class="resumen-carrito">
+
+            <div class="resumen-carrito-texto">
+                <p>Resumen del pedido</p>
+                <h3>Total de la compra</h3>
+                <span>Importe de las prendas seleccionadas</span>
+            </div>
+
+            <div class="resumen-carrito-final">
+                <p class="total-carrito">${{ total }}</p>
+
+                <a class="boton boton-finalizar" href="{% url 'confirmar_compra' %}">
+                    Continuar con la compra
+                </a>
+
+                <a class="enlace-seguir-comprando" href="{% url 'lista_prendas' %}">
+                    Seguir explorando prendas
+                </a>
+            </div>
+
+        </section>
+
+        {% else %}
+
+        <section class="carrito-vacio">
+            <div class="icono-carrito-vacio" aria-hidden="true">
+                <svg viewBox="0 0 48 48" width="48" height="48" fill="none">
+                    <path d="M7 9h5l4 21h19l5-15H14" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" />
+                    <circle cx="19" cy="37" r="2.5" stroke="currentColor" stroke-width="2" />
+                    <circle cx="33" cy="37" r="2.5" stroke="currentColor" stroke-width="2" />
+                </svg>
+            </div>
+
+            <h3>Tu carrito está vacío</h3>
+
+            <p>Todavía no elegiste tus prendas favoritas.</p>
+
+            <a class="boton" href="{% url 'lista_prendas' %}">
+                Explorar la colección
+            </a>
+        </section>
+
+        {% endif %}
+
+    </main>
+
+    <footer>
+        <p>Mi tienda de ropa · Gracias por visitarnos</p>
+    </footer>
+
+    {% include "agente_ia/widget_chat.html" %}
+
+</body>
+
+</html>

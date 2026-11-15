@@ -1,0 +1,117 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>{{ prenda.nombre }} | Mi tienda de ropa</title>
+    <meta name="description" content="{{ prenda.descripcion|striptags|truncatechars:150 }}">
+
+    <link rel="stylesheet" href="{% static 'productos/css/tienda.css' %}">
+</head>
+
+<body>
+
+    <header class="encabezado-tienda">
+        <h1>
+            <a href="{% url 'lista_prendas' %}" class="logo-tienda">
+                Mi tienda de ropa
+            </a>
+        </h1>
+
+        <nav class="navegacion-tienda" aria-label="Navegación principal">
+            <a href="{% url 'lista_prendas' %}">Inicio</a>
+            <a href="{% url 'lista_prendas' %}#catalogo-productos">Colección</a>
+            <a class="carrito-link" href="{% url 'ver_carrito' %}">
+                Mi carrito
+            </a>
+        </nav>
+    </header>
+
+    <main class="detalle-contenedor">
+
+        <a class="volver" href="{% url 'lista_prendas' %}">
+            &larr; Volver a la tienda
+        </a>
+
+        <article class="detalle-producto">
+
+            <div class="detalle-imagen">
+                {% if prenda.imagen %}
+                <img src="{{ prenda.imagen.url }}" alt="{{ prenda.nombre }}">
+                {% else %}
+                <div class="sin-imagen">
+                    Imagen no disponible
+                </div>
+                {% endif %}
+            </div>
+
+            <div class="detalle-info">
+
+                <p class="etiqueta">NUESTRA COLECCIÓN</p>
+
+                <h2>{{ prenda.nombre }}</h2>
+
+                <p class="detalle-precio">
+                    ${{ prenda.precio }}
+                </p>
+
+                <div class="detalle-descripcion">
+                    {{ prenda.descripcion|linebreaks }}
+                </div>
+
+                <div class="detalle-compra">
+
+                    {% if prenda.disponible and prenda.stock > 0 %}
+
+                    <p class="stock">
+                        <span class="indicador-stock"></span>
+                        Disponible · {{ prenda.stock }} unidades en stock
+                    </p>
+
+                    <form method="post" action="{% url 'agregar_carrito' prenda.id %}">
+                        {% csrf_token %}
+
+                        <div class="detalle-cantidad">
+                            <label for="cantidad">Cantidad</label>
+
+                            <input type="number" id="cantidad" name="cantidad" value="1" min="1"
+                                max="{{ prenda.stock }}" required>
+                        </div>
+
+                        <button class="boton boton-agregar" type="submit">
+                            Agregar al carrito
+                        </button>
+                    </form>
+
+                    {% else %}
+
+                    <p class="stock agotado">
+                        Producto no disponible
+                    </p>
+
+                    <button class="boton boton-agregar" type="button" disabled>
+                        Agotado
+                    </button>
+
+                    {% endif %}
+
+                </div>
+
+            </div>
+
+        </article>
+
+    </main>
+
+    <footer>
+        <p>Mi tienda de ropa · Gracias por visitarnos</p>
+    </footer>
+
+    {% include "agente_ia/widget_chat.html" %}
+
+</body>
+
+</html>

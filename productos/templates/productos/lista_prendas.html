@@ -1,0 +1,233 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Descubrí prendas, encontrá tu próximo look y explorá nuestra colección de ropa.">
+
+    <title>Mi tienda de ropa | Catálogo</title>
+
+    <link rel="stylesheet" href="{% static 'productos/css/tienda.css' %}">
+</head>
+
+<body>
+
+    <header class="encabezado-tienda">
+        <h1>
+            <a href="{% url 'lista_prendas' %}" class="logo-tienda">
+                Mi tienda de ropa
+            </a>
+        </h1>
+
+        <nav class="navegacion-tienda" aria-label="Navegación principal">
+            <a href="{% url 'lista_prendas' %}">Inicio</a>
+            <a href="#catalogo-productos">Colección</a>
+            <a class="carrito-link" href="{% url 'ver_carrito' %}">
+                Mi carrito
+            </a>
+        </nav>
+    </header>
+
+
+    <section class="presentacion">
+        <span class="presentacion-etiqueta">NUEVA TEMPORADA</span>
+        <h2>Encontrá tu próximo look</h2>
+        <p>Descubrí nuestras prendas y elegí tus favoritas.</p>
+        <a href="#catalogo-productos" class="boton-presentacion">Explorar colección</a>
+    </section>
+
+    <nav class="categorias-acceso" aria-label="Explorar categorías">
+        <a href="{% url 'lista_prendas' %}#catalogo-productos"
+            class="{% if not categoria_seleccionada %}categoria-activa{% endif %}">
+            Todas
+        </a>
+
+        {% for valor, nombre in categorias %}
+        <a href="?categoria={{ valor|urlencode }}#catalogo-productos"
+            class="{% if categoria_seleccionada == valor %}categoria-activa{% endif %}">
+            {{ nombre }}
+        </a>
+        {% endfor %}
+    </nav>
+
+    <main class="catalogo" id="catalogo-productos">
+
+        <div class="encabezado-catalogo">
+            <div>
+                <h2>Nuestra colección</h2>
+                <p>Encontrá las prendas ideales para vos.</p>
+            </div>
+        </div>
+
+        <div class="herramientas-catalogo">
+
+            <form method="get" action="{% url 'lista_prendas' %}" class="buscador-prendas">
+                <label for="buscar">Buscar prendas</label>
+
+                <div class="campo-busqueda">
+                    <input type="search" id="buscar" name="buscar" placeholder="Ej.: remera negra"
+                        value="{{ busqueda }}">
+
+                    {% if categoria_seleccionada %}
+                    <input type="hidden" name="categoria" value="{{ categoria_seleccionada }}">
+                    {% endif %}
+
+                    <button type="submit">Buscar</button>
+                </div>
+            </form>
+
+            <form method="get" action="{% url 'lista_prendas' %}" class="filtro-categorias">
+                <label for="categoria">Categoría</label>
+
+                <div class="campo-filtro">
+
+                    <select name="categoria" id="categoria">
+                        <option value="" {% if not categoria_seleccionada %}selected{% endif %}>
+                            Todas las categorías
+                        </option>
+                        {% for valor, nombre in categorias %}
+                        <!-- beautify ignore:start -->
+                        <option value="{{ valor }}" {% if categoria_seleccionada == valor %}selected{% endif %}>
+                        <!-- beautify ignore:end -->
+                        {{ nombre }}
+                        </option>
+                        {% endfor %}
+                    </select>
+
+                    {% if busqueda %}
+                    <input type="hidden" name="buscar" value="{{ busqueda }}">
+                    {% endif %}
+
+                    <button type="submit">Filtrar</button>
+                </div>
+            </form>
+
+            {% if categoria_seleccionada or busqueda %}
+            <a href="{% url 'lista_prendas' %}" class="limpiar-filtro">
+                Limpiar búsqueda y filtros
+            </a>
+            {% endif %}
+
+        </div>
+
+        {% if busqueda or categoria_seleccionada %}
+        <div class="resultados-catalogo">
+            <p>
+                Estás viendo resultados
+                {% if busqueda %} para <strong>«{{ busqueda }}»</strong>{% endif %}
+                {% if categoria_seleccionada %} con la categoría seleccionada{% endif %}.
+            </p>
+        </div>
+        {% endif %}
+
+        <section class="productos-grid" aria-label="Productos disponibles">
+
+            {% for prenda in prendas %}
+
+
+            <article class="producto">
+
+                <div class="producto-imagen-contenedor">
+                    {% if not prenda.disponible or prenda.stock <= 0 %} <span class="etiqueta-agotado">Agotado</span>
+                        {% endif %}
+
+                        <a class="producto-imagen-link" href="{% url 'detalle_prenda' prenda.id %}"
+                            aria-label="Ver {{ prenda.nombre }}">
+                            {% if prenda.imagen %}
+                            <img src="{{ prenda.imagen.url }}" alt="{{ prenda.nombre }}" loading="lazy">
+                            {% else %}
+                            <div class="sin-imagen">
+                                <span>Imagen no disponible</span>
+                            </div>
+                            {% endif %}
+                        </a>
+                </div>
+
+                <div class="producto-info">
+
+                    <h3>
+                        <a class="producto-titulo" href="{% url 'detalle_prenda' prenda.id %}">
+                            {{ prenda.nombre }}
+                        </a>
+                    </h3>
+
+                    <p class="descripcion">
+                        {{ prenda.descripcion|truncatewords:20 }}
+                    </p>
+
+                    <strong class="precio">
+                        ${{ prenda.precio|floatformat:2 }}
+                    </strong>
+
+                    {% if prenda.disponible and prenda.stock > 0 %}
+                    <p class="stock">
+                        Disponible · Stock: {{ prenda.stock }}
+                    </p>
+                    {% else %}
+                    <p class="stock agotado">
+                        Sin stock disponible
+                    </p>
+                    {% endif %}
+
+                    <a class="boton" href="{% url 'detalle_prenda' prenda.id %}">
+                        Ver producto
+                    </a>
+
+                </div>
+
+            </article>
+
+            {% empty %}
+
+            <div class="vacio">
+                {% if busqueda or categoria_seleccionada %}
+                <h3>No encontramos prendas con esos criterios</h3>
+                <p>Probá con otra búsqueda o seleccioná una categoría diferente.</p>
+                <a href="{% url 'lista_prendas' %}" class="boton">Ver toda la colección</a>
+                {% else %}
+                <h3>Todavía no hay prendas publicadas</h3>
+                <p>Cuando agregues productos desde el administrador, aparecerán acá.</p>
+                {% endif %}
+            </div>
+
+            {% endfor %}
+
+        </section>
+
+        {% if pagina.has_other_pages %}
+        <nav class="paginacion" aria-label="Paginación del catálogo">
+
+            {% if pagina.has_previous %}
+            <a
+                href="?page={{ pagina.previous_page_number }}{% if busqueda %}&buscar={{ busqueda|urlencode }}{% endif %}{% if categoria_seleccionada %}&categoria={{ categoria_seleccionada|urlencode }}{% endif %}">
+                &laquo; Anterior
+            </a>
+            {% endif %}
+
+            <span>
+                Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}
+            </span>
+
+            {% if pagina.has_next %}
+            <a
+                href="?page={{ pagina.next_page_number }}{% if busqueda %}&buscar={{ busqueda|urlencode }}{% endif %}{% if categoria_seleccionada %}&categoria={{ categoria_seleccionada|urlencode }}{% endif %}">
+                Siguiente &raquo;
+            </a>
+            {% endif %}
+
+        </nav>
+        {% endif %}
+
+    </main>
+
+    <footer>
+        <p>Mi tienda de ropa · Gracias por visitarnos</p>
+    </footer>
+
+    {% include "agente_ia/widget_chat.html" %}
+
+</body>
+
+</html>

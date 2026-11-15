@@ -1,0 +1,154 @@
+#asistente-chat {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 9999;
+    font-family: Arial, sans-serif;
+}
+
+#boton-chat {
+    width: 62px;
+    height: 62px;
+    border: none;
+    border-radius: 50%;
+    background: #222;
+    color: white;
+    font-size: 27px;
+    cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+}
+
+#ventana-chat {
+    display: none;
+    position: absolute;
+    right: 0;
+    bottom: 76px;
+    width: 350px;
+    max-width: calc(100vw - 32px);
+    height: 480px;
+    max-height: 70vh;
+    background: white;
+    border-radius: 14px;
+    box-shadow: 0 5px 25px rgba(0, 0, 0, .22);
+    overflow: hidden;
+    flex-direction: column;
+}
+
+#ventana-chat.abierto {
+    display: flex;
+}
+
+.chat-cabecera {
+    background: #222;
+    color: white;
+    padding: 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.chat-cabecera strong {
+    font-size: 16px;
+}
+
+.chat-cabecera-acciones {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+#finalizar-chat {
+    background: none;
+    border: none;
+    color: white;
+    font-size: 19px;
+    cursor: pointer;
+    line-height: 1;
+    padding: 0 4px;
+    opacity: 0.85;
+}
+
+#finalizar-chat:hover {
+    opacity: 1;
+}
+
+#cerrar-chat {
+    background: none;
+    border: none;
+    color: white;
+    font-size: 23px;
+    cursor: pointer;
+    line-height: 1;
+}
+
+#chat-mensajes {
+    flex: 1;
+    padding: 14px;
+    overflow-y: auto;
+    background: #f5f5f5;
+}
+
+.chat-mensaje {
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 12px;
+    max-width: 90%;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.chat-cliente {
+    background: #222;
+    color: white;
+    margin-left: auto;
+}
+
+.chat-agente {
+    background: white;
+    color: #222;
+    margin-right: auto;
+}
+
+#formulario-chat {
+    display: flex;
+    gap: 8px;
+    padding: 12px;
+    border-top: 1px solid #ddd;
+    background: white;
+}
+
+#entrada-chat {
+    flex: 1;
+    min-width: 0;
+    padding: 11px;
+    border: 1px solid #ccc;
+    border-radius: 20px;
+    outline: none;
+}
+
+#enviar-chat {
+    border: none;
+    border-radius: 20px;
+    padding: 0 16px;
+    background: #222;
+    color: white;
+    cursor: pointer;
+}
+
+#enviar-chat:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+
+@media (max-width: 480px) {
+    #asistente-chat {
+        right: 14px;
+        bottom: 14px;
+    }
+
+    #ventana-chat {
+        width: calc(100vw - 28px);
+    }
+}

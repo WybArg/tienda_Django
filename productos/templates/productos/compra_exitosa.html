@@ -1,0 +1,201 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Compra exitosa | Mi tienda de ropa</title>
+
+    <link rel="stylesheet" href="{% static 'productos/css/tienda.css' %}">
+</head>
+
+<body>
+
+    <header class="encabezado-tienda">
+        <h1>
+            <a href="{% url 'lista_prendas' %}" class="logo-tienda">
+                Mi tienda de ropa
+            </a>
+        </h1>
+
+        <nav class="navegacion-tienda" aria-label="Navegación principal">
+            <a href="{% url 'lista_prendas' %}">Inicio</a>
+            <a href="{% url 'lista_prendas' %}#catalogo-productos">Colección</a>
+            <a class="carrito-link" href="{% url 'lista_prendas' %}">
+                Volver a la tienda
+            </a>
+        </nav>
+    </header>
+
+    <main class="pagina-exitosa">
+
+        <section class="mensaje-exitoso">
+
+
+            {% if pedido.estado_pago == "aprobado" %}
+            <div class="icono-exito" aria-hidden="true">
+                <span>✓</span>
+            </div>
+            {% elif pedido.estado_pago == "rechazado" %}
+            <div class="icono-exito" aria-hidden="true">
+                <span>!</span>
+            </div>
+            {% else %}
+            <div class="icono-exito" aria-hidden="true">
+                <span>…</span>
+            </div>
+            {% endif %}
+
+
+
+            {% if pedido.estado_pago == "aprobado" %}
+            <p class="etiqueta-exitosa">PAGO APROBADO</p>
+            <h2>¡Gracias por tu compra!</h2>
+            <p class="texto-exito">
+                Tu pago fue confirmado. A continuación,
+                encontrás el resumen de tu pedido.
+            </p>
+            {% elif pedido.estado_pago == "rechazado" %}
+            <p class="etiqueta-exitosa">PAGO RECHAZADO</p>
+            <h2>No se pudo confirmar el pago</h2>
+            <p class="texto-exito">
+                Tu pago figura como rechazado. Contactanos
+                si necesitás ayuda con tu pedido.
+            </p>
+            {% else %}
+            <p class="etiqueta-exitosa">PEDIDO REGISTRADO</p>
+            <h2>Tu pedido está pendiente</h2>
+            <p class="texto-exito">
+                Recibimos tu pedido, pero todavía no tenemos
+                confirmación del pago. Podés consultar nuevamente
+                más tarde.
+            </p>
+
+            {% if pedido.estado_pago == "pendiente" %}
+            {% if request.session.pedido_pago_reintento_id == pedido.id %}
+            <form method="post" action="{% url 'reintentar_pago' %}">
+                {% csrf_token %}
+                <button type="submit" class="boton">
+                    Reintentar pago
+                </button>
+            </form>
+            {% endif %}
+            {% endif %}
+            {% endif %}
+            <div class="numero-pedido">
+                <span>Número de pedido</span>
+                <strong>#{{ pedido.id }}</strong>
+            </div>
+
+        </section>
+
+        <section class="panel-compra panel-datos-exitoso">
+
+            <div class="titulo-panel-compra">
+                <span class="numero-panel">01</span>
+                <div>
+                    <h3>Datos del pedido</h3>
+                    <p>Información de tu compra.</p>
+                </div>
+            </div>
+
+            <div class="datos-pedido-grid">
+
+                <div class="dato-pedido">
+                    <span>Cliente</span>
+                    <strong>{{ pedido.nombre_cliente }}</strong>
+                </div>
+
+                <div class="dato-pedido">
+                    <span>Correo electrónico</span>
+                    <strong>{{ pedido.email_cliente }}</strong>
+                </div>
+
+                <div class="dato-pedido">
+                    <span>Dirección de entrega</span>
+                    <strong>{{ pedido.direccion }}</strong>
+                </div>
+
+                <div class="dato-pedido">
+                    <span>Estado del pedido</span>
+                    <strong class="estado-pedido">
+                        {{ pedido.get_estado_display }}
+                    </strong>
+                </div>
+
+                <div class="dato-pedido">
+                    <span>Fecha de compra</span>
+                    <strong>{{ pedido.fecha|date:"d/m/Y H:i" }}</strong>
+                </div>
+
+            </div>
+
+        </section>
+
+        <section class="panel-compra panel-productos-exitoso">
+
+            <div class="titulo-panel-compra">
+                <span class="numero-panel">02</span>
+                <div>
+                    <h3>Productos comprados</h3>
+                    <p>El detalle de los artículos de tu pedido.</p>
+                </div>
+            </div>
+
+            <div class="productos-pedido">
+
+                {% for item in pedido.detalles.all %}
+
+                <article class="linea-pedido">
+
+                    <div class="info-linea-pedido">
+                        <strong>{{ item.nombre_prenda }}</strong>
+                        <p>Cantidad: {{ item.cantidad }}</p>
+                        <p>Precio unitario: ${{ item.precio_unitario }}</p>
+                    </div>
+
+                    <strong class="precio-linea-pedido">
+                        ${{ item.subtotal }}
+                    </strong>
+
+                </article>
+
+                {% empty %}
+
+                <p class="pedido-sin-productos">
+                    No hay detalles de productos para mostrar.
+                </p>
+
+                {% endfor %}
+
+            </div>
+
+            <div class="total-pedido">
+                <span>Total del pedido</span>
+                <strong>${{ pedido.total }}</strong>
+            </div>
+
+        </section>
+
+        <section class="cierre-exitoso">
+            <p>¡Gracias por elegir nuestra tienda!</p>
+
+            <a class="boton boton-volver-tienda" href="{% url 'lista_prendas' %}">
+                Seguir comprando
+                <span aria-hidden="true">→</span>
+            </a>
+        </section>
+
+    </main>
+
+    <footer>
+        <p>Mi tienda de ropa · Gracias por visitarnos</p>
+    </footer>
+
+    {% include "agente_ia/widget_chat.html" %}
+
+</body>
+
+</html>

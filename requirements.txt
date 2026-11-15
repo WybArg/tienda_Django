@@ -1,0 +1,17 @@
+asgiref==3.12.1
+certifi==2026.7.22
+charset-normalizer==3.5.2
+Django==5.2.17
+idna==3.20
+mercadopago==3.6.0
+oauthlib==4.0.0
+pillow==12.3.0
+python-dotenv==1.2.4
+requests==2.34.2
+requests-oauthlib==2.0.0
+sqlparse==0.6.0
+typing_extensions==4.16.0
+tzdata==2026.5
+urllib3==2.8.0
+openai==3.42.1
+reportlab==5.1.0

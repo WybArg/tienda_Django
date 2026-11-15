@@ -1,0 +1,42 @@
+{% load static %}
+
+<link rel="stylesheet" href="{% static 'agente_ia/css/chat.css' %}">
+
+<div id="asistente-chat">
+    <button id="boton-chat" type="button" aria-label="Abrir asistente virtual">
+        💬
+    </button>
+
+    <section id="ventana-chat" aria-label="Asistente virtual">
+        <div class="chat-cabecera">
+            <strong>Asistente virtual</strong>
+            <div class="chat-cabecera-acciones">
+                <button id="finalizar-chat" type="button" aria-label="Finalizar conversación" title="Finalizar conversación">
+                    ↺
+                </button>
+                <button id="cerrar-chat" type="button" aria-label="Minimizar chat" title="Minimizar chat">
+                    ×
+                </button>
+            </div>
+        </div>
+
+        <div id="chat-mensajes" aria-live="polite">
+            <div class="chat-mensaje chat-agente">
+                ¡Hola! Soy el asistente virtual de la tienda.
+            </div>
+        </div>
+
+        <form id="formulario-chat">
+            {% csrf_token %}
+
+            <input id="entrada-chat" type="text" placeholder="Escribí tu consulta..." maxlength="2000"
+                autocomplete="off" required>
+
+            <button id="enviar-chat" type="submit">
+                Enviar
+            </button>
+        </form>
+    </section>
+</div>
+
+<script src="{% static 'agente_ia/js/chat.js' %}" defer></script>

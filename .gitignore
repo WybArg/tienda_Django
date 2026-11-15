@@ -1,0 +1,30 @@
+
+# Variables de entorno y credenciales privadas
+.env
+.env.*
+
+# Excepción para plantillas de configuración sin secretos
+!.env.example
+
+# Entorno virtual de Python
+venv/
+.venv/
+
+# Caché de Python
+__pycache__/
+*.py[cod]
+
+# Base de datos local
+db.sqlite3
+
+# Archivos locales subidos a la tienda
+media/
+
+# Archivos temporales y locales de Docker
+.docker/
+
+# Archivos de entorno locales
+*.local
+
+# Bases de datos de respaldo
+db_*.sqlite3
