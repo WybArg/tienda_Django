@@ -1,0 +1,613 @@
+"""
+Orquestador principal del Agente de IA para la tienda Django.
+Coordina la interacción entre el cliente, las políticas generales,
+los Agent Skills especializados y las herramientas de Django, utilizando Groq como motor de IA.
+"""
+
+import os
+import json
+import re
+import logging
+from typing import Dict, List, Set, Optional, Any, Tuple
+
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+
+from productos.models import Prenda
+from .models import (
+    Conversacion,
+    Mensaje,
+    VerificacionEmailPresupuesto,
+)
+from .policies import (
+    obtener_politicas_sistema,
+    validar_politica_verificacion_historial,
+    aplicar_guardrail_honestidad_modificacion,
+    aplicar_guardrail_enlaces_pdf,
+)
+from .skill_loader import (
+    Skill,
+    SkillRegistry,
+    SkillSelector,
+    registro_skills,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class AgenteOrquestador:
+    """
+    Orquestador del flujo comercial de IA.
+    Responsabilidades:
+    - Recuperar la conversación y su estado contextual en Django.
+    - Seleccionar dinámicamente los Agent Skills adecuados para la consulta.
+    - Ensamblar el prompt del sistema combinando políticas y directivas de los skills activos.
+    - Restringir las herramientas expuestas a Groq únicamente a las autorizadas por los skills activos.
+    - Gestionar el ciclo de razonamiento y ejecución con Groq (hasta 4 iteraciones).
+    - Despachar las llamadas a herramientas Django controlando errores y evitando duplicaciones.
+    - Aplicar guardrails en backend para evitar afirmaciones no respaldadas (honestidad y enlaces).
+    - Persistir el historial de mensajes de cliente y agente en la base de datos.
+    """
+
+    def __init__(
+        self,
+        conversacion_id: int,
+        cliente_groq: Optional[Any] = None,
+        registry: Optional[SkillRegistry] = None,
+        selector: Optional[SkillSelector] = None,
+        modelo: str = "qwen/qwen3.8-27b",
+        max_intentos: int = 4,
+        max_completion_tokens: int = 700,
+    ):
+        self.conversacion_id = conversacion_id
+        try:
+            self.conversacion = Conversacion.objects.get(
+                id=conversacion_id,
+                estado="abierta",
+            )
+        except Conversacion.DoesNotExist:
+            raise ValidationError("La conversación no existe o está cerrada.")
+
+        self.registry = registry or registro_skills
+        self.selector = selector or SkillSelector(self.registry)
+        self.modelo = modelo
+        self.max_intentos = max_intentos
+        self.max_completion_tokens = max_completion_tokens
+
+        # Cargar cliente de Groq de forma diferida si no se proveyó
+        if cliente_groq is not None:
+            self.cliente_groq = cliente_groq
+        else:
+            from .services import obtener_cliente_groq
+            self.cliente_groq = obtener_cliente_groq()
+
+    def recuperar_contexto_verificacion(self) -> Tuple[bool, str]:
+        """
+        Determina si la sesión actual cuenta con verificación vigente de correo electrónico.
+        """
+        verificacion = (
+            VerificacionEmailPresupuesto.objects.filter(
+                session_key=self.conversacion.session_key,
+                verificado=True,
+                fecha_expiracion__gt=timezone.now(),
+            )
+            .order_by("-fecha_creacion")
+            .first()
+        )
+
+        if verificacion is not None:
+            contexto = f"""
+ESTADO DE AUTORIZACIÓN:
+- El correo del cliente está VERIFICADO y VIGENTE: '{verificacion.email}'.
+- El cliente está plenamente autorizado para consultar sus presupuestos anteriores y para modificar presupuestos asociados a este correo.
+- No le pidas que vuelva a verificar su correo electrónico ni le envíes un nuevo código, ya está verificado en esta sesión.
+"""
+            return True, contexto
+
+        contexto = """
+ESTADO DE AUTORIZACIÓN:
+- El cliente todavía NO tiene su correo electrónico verificado en esta sesión.
+- Para consultar presupuestos anteriores o para modificar un presupuesto anterior, es obligatorio exigir la verificación previa del correo electrónico.
+- Solicitale su correo electrónico y utilizá la herramienta solicitar_codigo_verificacion.
+- Nunca consultes presupuestos ni prepares modificaciones de presupuestos anteriores hasta que el correo esté debidamente verificado.
+"""
+        return False, contexto
+
+    def recuperar_contexto_propuesta_activa(self) -> Tuple[bool, str, List[Dict[str, Any]]]:
+        """
+        Recupera los datos de la propuesta de presupuesto pendiente si existe en la conversación.
+        """
+        pendiente = self.conversacion.datos_presupuesto_pendiente or {}
+        items_pendientes = pendiente.get("items", [])
+        estado_pendiente = pendiente.get("estado")
+        tiene_propuesta = bool(
+            items_pendientes and estado_pendiente in ("esperando_confirmacion", "esperando_datos_cliente")
+        )
+
+        if not tiene_propuesta:
+            return False, "", []
+
+        detalles_propuesta = []
+        for it in items_pendientes:
+            p_id = it.get("prenda_id")
+            cant = it.get("cantidad")
+            prenda = Prenda.objects.filter(id=p_id).first()
+            if prenda:
+                subt = prenda.precio * cant
+                detalles_propuesta.append(
+                    f"  * Prenda ID: {prenda.id} | Nombre: '{prenda.nombre}' | "
+                    f"Cantidad actual: {cant} | Precio unitario vigente: ${prenda.precio} | Subtotal: ${subt}"
+                )
+
+        orig_id = pendiente.get("presupuesto_original_id")
+        orig_str = f" (preparada a partir del presupuesto anterior #{orig_id})" if orig_id else ""
+        contexto = f"""
+PROPUESTA DE PRESUPUESTO PENDIENTE ACTUAL EN SISTEMA{orig_str}:
+- Hay una propuesta pendiente activa en estado '{estado_pendiente}'.
+- Productos actualmente incluidos en la propuesta pendiente:
+{chr(10).join(detalles_propuesta)}
+- Para modificar cantidades o productos de esta propuesta pendiente, ES OBLIGATORIO llamar a la herramienta 'modificar_presupuesto'.
+- Si el cliente solicita cambiar la cantidad de una prenda ya presente (por ejemplo, cambiar de 3 a 2), utilizá DIRECTAMENTE su Prenda ID indicado arriba con la nueva cantidad en la lista 'items' de 'modificar_presupuesto'. No consultes el catálogo para prendas que ya están en la propuesta.
+- NUNCA afirmes que modificaste la propuesta sin haber ejecutado exitosamente la herramienta 'modificar_presupuesto'.
+"""
+        return True, contexto, items_pendientes
+
+    def construir_prompt_sistema(
+        self,
+        skills: List[Skill],
+        contexto_verificacion: str,
+        contexto_propuesta: str,
+    ) -> str:
+        """
+        Ensambla las directivas de sistema combinando identidad comercial,
+        políticas obligatorias, estado de sesión y las directivas de los skills activos.
+        """
+        politicas = obtener_politicas_sistema()
+
+        instrucciones_skills = []
+        for s in skills:
+            instrucciones_skills.append(
+                f"### AGENT SKILL ACTIVO: {s.name.upper()}\n{s.get_prompt_instructions()}"
+            )
+        bloque_skills = "\n\n".join(instrucciones_skills)
+
+        prompt = f"""Sos el asistente comercial de una tienda de ropa.
+
+Respondé siempre en español argentino, con amabilidad,
+claridad y un tono natural.
+
+{politicas}
+
+{contexto_verificacion}
+
+{contexto_propuesta}
+
+======================================================================
+AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
+======================================================================
+{bloque_skills}
+======================================================================
+"""
+        return prompt
+
+    def recuperar_historial_mensajes(self, limite: int = 12) -> List[Dict[str, str]]:
+        """
+        Recupera los últimos mensajes de la conversación ordenados cronológicamente.
+        """
+        historial = list(
+            self.conversacion.mensajes.order_by("-fecha_creacion")[:limite]
+        )
+        historial.reverse()
+
+        mensajes = []
+        for registro in historial:
+            mensajes.append({
+                "role": "user" if registro.tipo == "cliente" else "assistant",
+                "content": registro.contenido,
+            })
+        return mensajes
+
+    def ejecutar_herramienta(
+        self,
+        nombre: str,
+        argumentos: Dict[str, Any],
+        herramientas_permitidas: Set[str],
+        correo_verificado: bool,
+    ) -> Tuple[Dict[str, Any], Optional[str], bool]:
+        """
+        Ejecuta la función técnica de Django correspondiente a la llamada de herramienta.
+        Retorna (resultado_dict, respuesta_directa_inmediata, fue_modificacion).
+        """
+        from .services import (
+            consultar_catalogo_para_agente,
+            guardar_presupuesto_pendiente,
+            modificar_presupuesto_pendiente,
+            guardar_datos_cliente_presupuesto,
+            consultar_presupuestos_anteriores,
+            preparar_modificacion_presupuesto_anterior,
+            obtener_pdf_presupuesto,
+            enviar_codigo_verificacion_presupuestos,
+            verificar_codigo_presupuestos,
+        )
+
+        # 1. Comprobación de autorización según skills activos
+        if nombre not in herramientas_permitidas:
+            return (
+                {"error": f"Herramienta '{nombre}' no autorizada por los skills activos."},
+                None,
+                False,
+            )
+
+        # 2. Comprobación de políticas de privacidad para herramientas de historial
+        error_politica = validar_politica_verificacion_historial(correo_verificado, nombre)
+        if error_politica:
+            return ({"error": error_politica}, None, False)
+
+        fue_modificacion = False
+        try:
+            if nombre == "consultar_catalogo":
+                resultado = consultar_catalogo_para_agente(
+                    termino=argumentos.get("termino", "")
+                )
+                return resultado, None, False
+
+            elif nombre == "preparar_presupuesto":
+                resultado = guardar_presupuesto_pendiente(
+                    conversacion_id=self.conversacion.id,
+                    items=argumentos.get("items", []),
+                    observaciones=argumentos.get("observaciones", ""),
+                )
+                return resultado, None, False
+
+            elif nombre == "modificar_presupuesto":
+                resultado = modificar_presupuesto_pendiente(
+                    conversacion_id=self.conversacion.id,
+                    items=argumentos.get("items", []),
+                    observaciones=argumentos.get("observaciones"),
+                )
+                return resultado, None, True
+
+            elif nombre == "guardar_datos_cliente":
+                resultado = guardar_datos_cliente_presupuesto(
+                    conversacion_id=self.conversacion.id,
+                    nombre=argumentos.get("nombre", ""),
+                    email=argumentos.get("email", ""),
+                )
+                return resultado, None, False
+
+            elif nombre == "consultar_presupuestos_anteriores":
+                resultado = consultar_presupuestos_anteriores(
+                    conversacion_id=self.conversacion.id,
+                )
+                return resultado, None, False
+
+            elif nombre == "preparar_modificacion_presupuesto_anterior":
+                resultado = preparar_modificacion_presupuesto_anterior(
+                    conversacion_id=self.conversacion.id,
+                    presupuesto_id=argumentos.get("presupuesto_id"),
+                )
+                return resultado, None, False
+
+            elif nombre == "obtener_pdf_presupuesto":
+                resultado = obtener_pdf_presupuesto(
+                    conversacion_id=self.conversacion.id,
+                    presupuesto_id=argumentos.get("presupuesto_id"),
+                )
+                respuesta_directa = (
+                    f"Podés descargar tu presupuesto en el siguiente enlace:\n\n"
+                    f"{resultado['mensaje']}"
+                )
+                return resultado, respuesta_directa, False
+
+            elif nombre == "solicitar_codigo_verificacion":
+                resultado = enviar_codigo_verificacion_presupuestos(
+                    conversacion_id=self.conversacion.id,
+                    email=argumentos.get("email", ""),
+                )
+                return resultado, resultado.get("mensaje"), False
+
+            elif nombre == "verificar_codigo_verificacion":
+                resultado = verificar_codigo_presupuestos(
+                    conversacion_id=self.conversacion.id,
+                    email=argumentos.get("email", ""),
+                    codigo=argumentos.get("codigo", ""),
+                )
+                return resultado, None, False
+
+            else:
+                return {"error": "Herramienta desconocida."}, None, False
+
+        except (ValueError, TypeError, ValidationError) as err:
+            logger.warning("Error al ejecutar herramienta %s: %s", nombre, err)
+            if nombre in ("obtener_pdf_presupuesto", "solicitar_codigo_verificacion"):
+                # Retornar error directamente al cliente
+                return {"error": str(err)}, str(err), False
+            if nombre == "modificar_presupuesto":
+                return {"error": str(err)}, None, False
+            return {"error": str(err)}, None, False
+
+    def ejecutar_ciclo(
+        self,
+        mensaje_cliente: str,
+        mensajes_contexto: List[Dict[str, Any]],
+        herramientas: List[Dict[str, Any]],
+        herramientas_permitidas: Set[str],
+        tiene_propuesta_activa: bool,
+        items_pendientes: List[Dict[str, Any]],
+        correo_verificado: bool,
+    ) -> str:
+        """
+        Ejecuta el ciclo de llamadas y respuestas con Groq controlando iteraciones,
+        ejecución de herramientas y aplicación de salvaguardas.
+        """
+        from .services import (
+            extraer_cambio_cantidad_simple,
+            modificar_presupuesto_pendiente,
+            obtener_pdf_presupuesto,
+            consultar_presupuestos_anteriores,
+        )
+
+        mensaje_normalizado = mensaje_cliente.lower()
+
+        # Detección de intenciones para guardrails
+        palabras_modificacion = (
+            "modificar", "modificacion", "modificación", "cambiar", "cambio",
+            "cambios", "editar", "edicion", "edición", "actualizar", "actualizacion",
+            "actualización", "corregir", "correccion", "corrección", "rehacer",
+            "retomar", "recuperar", "ajustar", "ajuste", "ajustes", "reemplazar",
+            "sustituir", "poner", "dejar", "quitar", "eliminar", "sacar", "agregar", "pasar",
+        )
+        patron_cambio_cantidad = bool(
+            re.search(r"\bde\s+\d+\s+a\s+\d+\b", mensaje_normalizado)
+            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|poner|poné|pone|dejar|dejá|deja|quiero)\s+(?:a\s+)?\d+\b", mensaje_normalizado)
+            or re.search(r"\b\d+\s+(?:unidades|unid|prendas|camperas|remeras)\b", mensaje_normalizado)
+        )
+        es_solicitud_modificacion = tiene_propuesta_activa and (
+            any(p in mensaje_normalizado for p in palabras_modificacion)
+            or patron_cambio_cantidad
+        )
+
+        palabras_descarga = (
+            "descargar", "descarga", "descargame", "descargá",
+            "bajar", "bajame", "bajá", "pdf",
+        )
+        es_solicitud_descarga = any(
+            p in mensaje_normalizado for p in palabras_descarga
+        ) and any(
+            k in mensaje_normalizado for k in ("presupuesto", "pdf", "presupuestos")
+        )
+
+        modificacion_ejecutada = False
+        error_modificacion = None
+        mensajes = list(mensajes_contexto)
+        herramientas_ejecutadas_set: Set[str] = set()
+
+        for intento in range(self.max_intentos):
+            llamada_kwargs: Dict[str, Any] = {
+                "model": self.modelo,
+                "messages": mensajes,
+                "max_completion_tokens": self.max_completion_tokens,
+            }
+            if herramientas:
+                llamada_kwargs["tools"] = herramientas
+                llamada_kwargs["tool_choice"] = "auto"
+
+            respuesta = self.cliente_groq.chat.completions.create(**llamada_kwargs)
+            mensaje_modelo = respuesta.choices[0].message
+
+            # Caso 1: El modelo decide responder en texto (sin solicitar herramientas)
+            if not mensaje_modelo.tool_calls:
+                respuesta_texto = mensaje_modelo.content or (
+                    "No pude generar una respuesta. ¿Podés reformular tu consulta?"
+                )
+
+                # Salvaguarda: Solicitud de descarga de presupuesto en PDF sin tool call
+                if es_solicitud_descarga:
+                    match_id = re.search(
+                        r"(?:presupuesto|presupuestos)\s*(?:nro|número|numero|id)?\s*#?\s*(\d+)",
+                        mensaje_normalizado,
+                    )
+                    if not match_id:
+                        match_id = re.search(r"#\s*(\d+)", mensaje_normalizado)
+                    if not match_id:
+                        match_id = re.search(
+                            r"\b(?:el\s+|descargar\s+|bajar\s+)?(\d+)\b",
+                            mensaje_normalizado,
+                        )
+
+                    if match_id:
+                        try:
+                            p_id = int(match_id.group(1))
+                            res_pdf = obtener_pdf_presupuesto(
+                                conversacion_id=self.conversacion.id,
+                                presupuesto_id=p_id,
+                            )
+                            respuesta_texto = (
+                                f"Podés descargar tu presupuesto en el siguiente enlace:\n\n"
+                                f"{res_pdf['mensaje']}"
+                            )
+                        except ValidationError as err:
+                            respuesta_texto = str(err)
+                    else:
+                        if not correo_verificado:
+                            respuesta_texto = (
+                                "Para descargar un presupuesto en PDF primero debés verificar tu correo electrónico."
+                            )
+                        else:
+                            try:
+                                hist = consultar_presupuestos_anteriores(self.conversacion.id)
+                                if hist["cantidad"] == 0:
+                                    respuesta_texto = (
+                                        "Tu correo está verificado, pero todavía no encontramos presupuestos anteriores en tu historial."
+                                    )
+                                else:
+                                    respuesta_texto = (
+                                        f"Encontré {hist['cantidad']} presupuesto(s) asociado(s) a tu correo:\n\n"
+                                    )
+                                    for p in hist["presupuestos"]:
+                                        respuesta_texto += (
+                                            f"Presupuesto #{p['numero']} - Fecha: {p['fecha']} - Total: ${p['total']}\n"
+                                        )
+                                    respuesta_texto += "\n¿Cuál de estos presupuestos deseás descargar en PDF? Indicame el número de presupuesto."
+                            except ValidationError as err:
+                                respuesta_texto = str(err)
+
+                # Salvaguarda: Neutralizar enlaces ficticios o alucinados
+                respuesta_texto = aplicar_guardrail_enlaces_pdf(respuesta_texto, es_solicitud_descarga)
+
+                # Salvaguarda: Modificación de propuesta pendiente sin tool call
+                if es_solicitud_modificacion and not modificacion_ejecutada:
+                    nueva_cant = extraer_cambio_cantidad_simple(mensaje_cliente)
+                    if nueva_cant is not None and len(items_pendientes) == 1 and intento < 3:
+                        try:
+                            p_id = items_pendientes[0]["prenda_id"]
+                            res_mod = modificar_presupuesto_pendiente(
+                                conversacion_id=self.conversacion.id,
+                                items=[{"prenda_id": p_id, "cantidad": nueva_cant}],
+                            )
+                            modificacion_ejecutada = True
+                            mensajes.append(mensaje_modelo)
+                            mensajes.append({
+                                "role": "user",
+                                "content": (
+                                    f"El sistema ya guardó en la base de datos la modificación solicitada: "
+                                    f"{nueva_cant} unidad(es) de la prenda ID {p_id}. "
+                                    f"Total actualizado: ${res_mod['total']}. "
+                                    f"Confirmá amablemente al cliente que la propuesta fue modificada con estos datos reales "
+                                    f"y recordale que para confirmarla definitivamente debe escribir exactamente: CONFIRMAR PRESUPUESTO."
+                                ),
+                            })
+                            continue
+                        except ValidationError as err:
+                            error_modificacion = str(err)
+                    elif intento < 2:
+                        mensajes.append(mensaje_modelo)
+                        mensajes.append({
+                            "role": "user",
+                            "content": (
+                                "ERROR: El cliente solicitó modificar la propuesta pendiente, pero no se ejecutó "
+                                "la herramienta obligatoria 'modificar_presupuesto'. Debes ejecutar 'modificar_presupuesto' "
+                                "con los items actualizados. No respondas en texto hasta haber ejecutado la herramienta."
+                            ),
+                        })
+                        continue
+
+                # Salvaguarda de honestidad para afirmaciones de modificación no concretadas
+                respuesta_texto = aplicar_guardrail_honestidad_modificacion(
+                    respuesta_texto,
+                    modificacion_ejecutada=modificacion_ejecutada,
+                    error_modificacion=error_modificacion,
+                )
+
+                return respuesta_texto
+
+            # Caso 2: El modelo solicita ejecutar una o más herramientas
+            mensajes.append(mensaje_modelo)
+
+            for llamada in mensaje_modelo.tool_calls:
+                nombre_herramienta = llamada.function.name
+                firma_ejecucion = f"{nombre_herramienta}:{llamada.function.arguments}"
+
+                # Evitar ejecución duplicada idéntica en la misma vuelta
+                if firma_ejecucion in herramientas_ejecutadas_set:
+                    mensajes.append({
+                        "role": "tool",
+                        "tool_call_id": llamada.id,
+                        "content": json.dumps({"aviso": "Herramienta ya ejecutada con los mismos parámetros."}),
+                    })
+                    continue
+
+                herramientas_ejecutadas_set.add(firma_ejecucion)
+
+                try:
+                    argumentos = json.loads(llamada.function.arguments)
+                except Exception:
+                    argumentos = {}
+
+                resultado, resp_directa, fue_mod = self.ejecutar_herramienta(
+                    nombre=nombre_herramienta,
+                    argumentos=argumentos,
+                    herramientas_permitidas=herramientas_permitidas,
+                    correo_verificado=correo_verificado,
+                )
+
+                if fue_mod:
+                    modificacion_ejecutada = True
+                    if "error" in resultado:
+                        error_modificacion = resultado["error"]
+
+                # Si la herramienta produce una respuesta directa (ej: PDF o código de verificación)
+                if resp_directa is not None:
+                    return resp_directa
+
+                mensajes.append({
+                    "role": "tool",
+                    "tool_call_id": llamada.id,
+                    "content": json.dumps(resultado, ensure_ascii=False),
+                })
+
+        raise ValidationError("El agente alcanzó el límite de consultas permitido.")
+
+    def conversar(self, mensaje: str) -> str:
+        """
+        Punto de entrada principal para el flujo de conversación:
+        Recibe el mensaje del cliente, orquesta la interacción y devuelve la respuesta final.
+        """
+        mensaje_limpio = str(mensaje or "").strip()
+        if not mensaje_limpio:
+            raise ValidationError("El mensaje no puede estar vacío.")
+
+        # 1. Guardar mensaje del cliente en base de datos
+        Mensaje.objects.create(
+            conversacion=self.conversacion,
+            tipo="cliente",
+            contenido=mensaje_limpio,
+        )
+
+        # 2. Recuperar contexto de autorización y propuesta activa
+        correo_verificado, ctx_verificacion = self.recuperar_contexto_verificacion()
+        tiene_propuesta, ctx_propuesta, items_pendientes = self.recuperar_contexto_propuesta_activa()
+
+        # 3. Selección dinámica de Agent Skills pertinentes
+        skills_activos = self.selector.seleccionar_skills(
+            mensaje=mensaje_limpio,
+            tiene_propuesta_activa=tiene_propuesta,
+            correo_verificado=correo_verificado,
+        )
+
+        # 4. Obtener esquemas de herramientas autorizadas por los skills activos
+        herramientas_schemas = self.registry.obtener_herramientas(skills_activos)
+        herramientas_permitidas = {
+            h["function"]["name"] for h in herramientas_schemas
+        }
+
+        # 5. Construir prompt del sistema y cargar historial de conversación
+        prompt_sistema = self.construir_prompt_sistema(
+            skills=skills_activos,
+            contexto_verificacion=ctx_verificacion,
+            contexto_propuesta=ctx_propuesta,
+        )
+
+        mensajes_completos = [{"role": "system", "content": prompt_sistema}]
+        mensajes_completos.extend(self.recuperar_historial_mensajes(limite=12))
+
+        # 6. Ejecutar ciclo de Groq con orquestación, herramientas y salvaguardas
+        respuesta_final = self.ejecutar_ciclo(
+            mensaje_cliente=mensaje_limpio,
+            mensajes_contexto=mensajes_completos,
+            herramientas=herramientas_schemas,
+            herramientas_permitidas=herramientas_permitidas,
+            tiene_propuesta_activa=tiene_propuesta,
+            items_pendientes=items_pendientes,
+            correo_verificado=correo_verificado,
+        )
+
+        # 7. Persistir la respuesta final del agente
+        Mensaje.objects.create(
+            conversacion=self.conversacion,
+            tipo="agente",
+            contenido=respuesta_final,
+        )
+
+        return respuesta_final
+

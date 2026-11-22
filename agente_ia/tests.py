@@ -657,7 +657,7 @@ class DescargaPresupuestoPdfObligatoriasTest(TestCase):
         self.assertIn(f"#{self.presupuesto_propio.id}", datos["respuesta"])
 
         # Verificar que el mensaje se guardó en la base de datos
-        ultimo_mensaje = self.conversacion.mensajes.last()
+        ultimo_mensaje = self.conversacion.mensajes.order_by("id").last()
         self.assertEqual(ultimo_mensaje.tipo, "agente")
         self.assertIn(enlace_esperado, ultimo_mensaje.contenido)
 
