@@ -23,6 +23,7 @@ from .policies import (
     obtener_politicas_sistema,
     validar_politica_verificacion_historial,
     aplicar_guardrail_honestidad_modificacion,
+    aplicar_guardrail_honestidad_presupuesto,
     aplicar_guardrail_enlaces_pdf,
 )
 from .skill_loader import (
@@ -350,6 +351,31 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         mensaje_normalizado = mensaje_cliente.lower()
 
         # Detección de intenciones para guardrails
+        es_negacion_modificacion = bool(
+            re.search(
+                r"\b(?:no\s+(?:quiero|deseo|voy\s+a)\s+(?:modificar|modificiar|cambiar|editar)|"
+                r"no\s+(?:modificar|modificiar|cambiar|editar)|"
+                r"sin\s+(?:modificar|modificiar|cambiar|editar)|"
+                r"no\s+es\s+(?:para\s+)?(?:modificar|cambiar)|"
+                r"tampoco\s+(?:quiero\s+)?(?:modificar|cambiar))\b",
+                mensaje_normalizado,
+            )
+        )
+
+        patrones_consulta_historial = [
+            r"\b(?:mostra|mostrame|mostranos|mostrar|ver|consultar|revisar|buscar|visualizar|listar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
+            r"\b(?:quiero|deseo|quisiera|podr[ií]a|podr[ií]as|puedo)\b.*\b(?:ver|consultar|revisar|buscar|mostrar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
+            r"\b(?:qu[eé]|cu[aá]les)\b.*\bpresupuestos?\b.*\b(?:tengo|hay|hice|existen|registrad[oa]s?)\b",
+            r"\bpresupuestos?\b.*\b(?:que\s+hice|del\s+mes\s+pasado|de\s+la\s+semana\s+pasada|anteriores?|previos?|pasados?)\b",
+            r"\b(?:mis?\s+presupuestos?\s+(?:anteriores?|previos?|pasados?))\b",
+            r"\bhistorial\b",
+        ]
+        es_solicitud_historial = any(
+            re.search(p, mensaje_normalizado) for p in patrones_consulta_historial
+        )
+        if es_negacion_modificacion and any(w in mensaje_normalizado for w in ("ver", "presupuesto", "historial", "mostrar")):
+            es_solicitud_historial = True
+
         palabras_modificacion = (
             "modificar", "modificacion", "modificación", "cambiar", "cambio",
             "cambios", "editar", "edicion", "edición", "actualizar", "actualizacion",
@@ -359,12 +385,24 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         )
         patron_cambio_cantidad = bool(
             re.search(r"\bde\s+\d+\s+a\s+\d+\b", mensaje_normalizado)
-            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|poner|poné|pone|dejar|dejá|deja|quiero)\s+(?:a\s+)?\d+\b", mensaje_normalizado)
-            or re.search(r"\b\d+\s+(?:unidades|unid|prendas|camperas|remeras)\b", mensaje_normalizado)
+            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta)\b.*\b(?:cantidad|unidades?|\d+|camperas|remeras|pantalones|buzos)\b", mensaje_normalizado)
+            or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja)\s+\d+\b", mensaje_normalizado)
         )
-        es_solicitud_modificacion = tiene_propuesta_activa and (
-            any(p in mensaje_normalizado for p in palabras_modificacion)
-            or patron_cambio_cantidad
+        solicita_modificar_anterior = (
+            not es_negacion_modificacion
+            and any(p in mensaje_normalizado for p in ("modificar", "modificacion", "modificación", "editar", "cambiar"))
+            and any(ref in mensaje_normalizado for ref in ("presupuesto", "anterior", "#", "propuesta"))
+            and not es_solicitud_historial
+        )
+        solicita_cambio_cantidad = (
+            not es_negacion_modificacion
+            and patron_cambio_cantidad
+            and not es_solicitud_historial
+        )
+        es_solicitud_modificacion = (not es_negacion_modificacion) and (
+            (tiene_propuesta_activa and not es_solicitud_historial and (any(p in mensaje_normalizado for p in palabras_modificacion) or patron_cambio_cantidad))
+            or solicita_modificar_anterior
+            or solicita_cambio_cantidad
         )
 
         palabras_descarga = (
@@ -377,8 +415,42 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             k in mensaje_normalizado for k in ("presupuesto", "pdf", "presupuestos")
         )
 
+        es_solicitud_preparar_presupuesto = bool(
+            (not es_solicitud_modificacion)
+            and (not es_solicitud_historial)
+            and (not es_solicitud_descarga)
+            and (
+                any(p in mensaje_normalizado for p in (
+                    "presupuesto", "cotizar", "cotizacion", "cotización", "armar presupuesto",
+                    "hacer un presupuesto", "preparar presupuesto", "precio por", "cuánto me saldría",
+                    "cuanto me saldria", "presupuestar"
+                ))
+                or (
+                    re.search(
+                        r"\b(?:quiero|quisiera|necesito|me\s+llevo|llevo|llevar[ií]a|dame|separame|apartame|armame|haceme|preparame|anotame|comprar|compro|cotizame|cotizar|presupuestar)\b.*?"
+                        r"(?:\b\d+\b|\b(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b)\s*"
+                        r"(?:de\s+)?(?:camperas?|remeras?|pantalones?|buzos?|camisetas?|prendas?|unidades?|art[ií]culos?|nike|jordan|adidas|topper|ansilta|[a-zA-Z]+)",
+                        mensaje_normalizado,
+                    )
+                    and any(
+                        item in mensaje_normalizado
+                        for item in (
+                            "campera", "camperas", "remera", "remeras", "pantalon", "pantalones",
+                            "buzo", "buzos", "camiseta", "camisetas", "prenda", "prendas",
+                            "nike", "jordan", "adidas", "topper", "ansilta", "piuquen",
+                            "crux", "aconcagua", "pampa", "prissa", "brio", "slalom",
+                            "neyun", "nazca", "lef", "aeris",
+                        )
+                    )
+                )
+            )
+        )
+
         modificacion_ejecutada = False
         error_modificacion = None
+        propuesta_preparada_ejecutada = False
+        error_preparar_presupuesto = None
+        historial_consultado = False
         mensajes = list(mensajes_contexto)
         herramientas_ejecutadas_set: Set[str] = set()
 
@@ -400,6 +472,49 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                 respuesta_texto = mensaje_modelo.content or (
                     "No pude generar una respuesta. ¿Podés reformular tu consulta?"
                 )
+
+                # Salvaguarda: Solicitud de consulta de historial sin tool call
+                if es_solicitud_historial and not historial_consultado:
+                    if not correo_verificado:
+                        respuesta_texto = (
+                            "Para que pueda acceder a la información de sus presupuestos anteriores, "
+                            "necesito verificar su identidad por seguridad. ¿Podría indicarme el correo "
+                            "electrónico con el que se registró?"
+                        )
+                    elif intento < 2:
+                        mensajes.append(mensaje_modelo)
+                        mensajes.append({
+                            "role": "user",
+                            "content": (
+                                "El cliente solicitó consultar sus presupuestos y su correo está verificado. "
+                                "Debes ejecutar la herramienta obligatoria 'consultar_presupuestos_anteriores' "
+                                "para obtener los datos reales de la base de datos."
+                            ),
+                        })
+                        continue
+                    else:
+                        try:
+                            hist = consultar_presupuestos_anteriores(self.conversacion.id)
+                            historial_consultado = True
+                            if hist["cantidad"] == 0:
+                                respuesta_texto = (
+                                    "Tu correo está verificado, pero todavía no encontramos presupuestos anteriores en tu historial."
+                                )
+                            else:
+                                respuesta_texto = (
+                                    f"Encontré {hist['cantidad']} presupuesto(s) asociado(s) a tu correo:\n\n"
+                                )
+                                for p in hist["presupuestos"]:
+                                    respuesta_texto += (
+                                        f"Presupuesto #{p['numero']} - Fecha: {p['fecha']} - Total: ${p['total']}\n"
+                                    )
+                                    for prod in p["productos"]:
+                                        respuesta_texto += (
+                                            f"- {prod['nombre']} x {prod['cantidad']} (${prod['subtotal']})\n"
+                                        )
+                                    respuesta_texto += "\n"
+                        except ValidationError as err:
+                            respuesta_texto = str(err)
 
                 # Salvaguarda: Solicitud de descarga de presupuesto en PDF sin tool call
                 if es_solicitud_descarga:
@@ -492,12 +607,49 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         })
                         continue
 
+                # Salvaguarda: Solicitud de creación de propuesta sin tool call
+                if es_solicitud_preparar_presupuesto and not propuesta_preparada_ejecutada:
+                    if intento < 2 and "preparar_presupuesto" in herramientas_permitidas:
+                        mensajes.append(mensaje_modelo)
+                        mensajes.append({
+                            "role": "user",
+                            "content": (
+                                "ERROR: El cliente solicitó preparar un presupuesto o cotización para prendas específicas con cantidades, "
+                                "pero no se ejecutó la herramienta técnica obligatoria 'preparar_presupuesto'. "
+                                "Debes consultar el catálogo si requieres los IDs reales y luego invocar 'preparar_presupuesto' "
+                                "con los items ([{'prenda_id': id, 'cantidad': cant}]). "
+                                "No respondas en texto ni presentes tablas hasta haber ejecutado la herramienta."
+                            ),
+                        })
+                        continue
+
+                # Salvaguarda de honestidad para creación de presupuestos
+                if not es_solicitud_historial and not es_solicitud_modificacion:
+                    self.conversacion.refresh_from_db(fields=["datos_presupuesto_pendiente"])
+                    pendiente_db = self.conversacion.datos_presupuesto_pendiente or {}
+                    estado_pendiente_actual = pendiente_db.get("estado")
+                    propuesta_realmente_guardada = propuesta_preparada_ejecutada or (
+                        bool(pendiente_db.get("items"))
+                        and estado_pendiente_actual in ("esperando_datos_cliente", "esperando_confirmacion")
+                        and not es_solicitud_preparar_presupuesto
+                    )
+
+                    respuesta_texto = aplicar_guardrail_honestidad_presupuesto(
+                        respuesta_texto,
+                        propuesta_guardada=propuesta_realmente_guardada,
+                        error_preparar=error_preparar_presupuesto,
+                        es_solicitud_presupuesto=es_solicitud_preparar_presupuesto,
+                        estado_pendiente=estado_pendiente_actual,
+                    )
+
                 # Salvaguarda de honestidad para afirmaciones de modificación no concretadas
-                respuesta_texto = aplicar_guardrail_honestidad_modificacion(
-                    respuesta_texto,
-                    modificacion_ejecutada=modificacion_ejecutada,
-                    error_modificacion=error_modificacion,
-                )
+                if es_solicitud_modificacion and not modificacion_ejecutada:
+                    respuesta_texto = aplicar_guardrail_honestidad_modificacion(
+                        respuesta_texto,
+                        modificacion_ejecutada=modificacion_ejecutada,
+                        error_modificacion=error_modificacion,
+                        es_solicitud_modificacion=True,
+                    )
 
                 return respuesta_texto
 
@@ -530,6 +682,15 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                     herramientas_permitidas=herramientas_permitidas,
                     correo_verificado=correo_verificado,
                 )
+
+                if nombre_herramienta == "consultar_presupuestos_anteriores":
+                    historial_consultado = True
+
+                if nombre_herramienta == "preparar_presupuesto":
+                    if "guardado" in resultado and resultado.get("guardado"):
+                        propuesta_preparada_ejecutada = True
+                    elif "error" in resultado:
+                        error_preparar_presupuesto = resultado["error"]
 
                 if fue_mod:
                     modificacion_ejecutada = True

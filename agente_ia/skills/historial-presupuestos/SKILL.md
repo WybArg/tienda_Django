@@ -21,6 +21,7 @@ intents:
 Gestionar de forma segura el acceso al historial de presupuestos de un cliente, autenticar su identidad mediante códigos de un solo uso enviados por correo electrónico y facilitar la descarga oficial de presupuestos en formato PDF.
 
 ## Cuándo activar
+- El cliente pide ver, mostrar o consultar sus presupuestos (ej. «mostrame el presupuesto», «quiero ver mi presupuesto», «qué presupuestos tengo», «el presupuesto que hice el mes pasado»).
 - El cliente pide ver sus presupuestos anteriores o su historial.
 - El cliente solicita descargar o recibir un presupuesto en PDF.
 - El cliente proporciona un correo electrónico para verificar su identidad o ingresa el código numérico de 6 dígitos recibido.
@@ -44,6 +45,10 @@ Gestionar de forma segura el acceso al historial de presupuestos de un cliente, 
    - La herramienta genera un enlace de descarga en la plataforma; no afirmar que el archivo fue enviado como adjunto al correo.
 4. **Respeto a errores de verificación**:
    - Si `solicitar_codigo_verificacion` informa que no hay presupuestos asociados a ese correo, comunicar exactamente esa situación al cliente y no afirmar que se envió un código.
+5. **Consultar no es modificar**:
+   - Consultar o mostrar presupuestos del historial (ej. «mostrame el presupuesto», «quiero ver mi presupuesto», «qué presupuestos tengo») es una operación de consulta/solo lectura.
+   - NUNCA interpretar una consulta de visualización como una solicitud de modificación de propuesta ni pedir al cliente prendas o cantidades para modificar cuando solo quiere ver su presupuesto o historial.
+   - Con correo verificado, es obligatorio utilizar la herramienta `consultar_presupuestos_anteriores` para obtener los datos reales desde la base de datos. Si no hay presupuestos, comunicarlo con claridad sin inventar registros.
 
 ## Flujo típico
 - **Consulta de Historial**:

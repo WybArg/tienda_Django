@@ -38,6 +38,7 @@ POLÍTICA 4: CONFIRMACIÓN ESTRICTA DE PRESUPUESTOS
 - Frases como "sí", "dale", "ok", "confirmo", "de acuerdo" NO confirman el presupuesto.
 - Groq tiene PROHIBIDO intentar confirmar presupuestos mediante herramientas; la confirmación se efectúa exclusivamente en el backend Python.
 - NUNCA afirmar que el presupuesto definitivo fue creado hasta que el backend informe el resultado exitoso.
+- NUNCA pedir al cliente que escriba CONFIRMAR PRESUPUESTO si la propuesta todavía no fue guardada en el sistema mediante preparar_presupuesto, ni antes de haber solicitado y guardado el nombre y correo del cliente mediante guardar_datos_cliente.
 """
 
 POLITICA_PRIVACIDAD_E_IDENTIDAD = """
@@ -97,12 +98,14 @@ def aplicar_guardrail_honestidad_modificacion(
     respuesta_texto: str,
     modificacion_ejecutada: bool,
     error_modificacion: Optional[str] = None,
+    es_solicitud_modificacion: bool = True,
 ) -> str:
     """
     Asegura que el modelo no afirme falsamente haber guardado una modificación
     en la base de datos si la herramienta modificar_presupuesto no se ejecutó con éxito.
+    Solo se aplica cuando existe una intención real de modificación de propuesta.
     """
-    if modificacion_ejecutada:
+    if not es_solicitud_modificacion or modificacion_ejecutada:
         return respuesta_texto
 
     palabras_afirmacion = (
@@ -142,4 +145,61 @@ def aplicar_guardrail_enlaces_pdf(respuesta_texto: str, es_solicitud_descarga: b
                 if es_solicitud_descarga:
                     return "Para descargar tu presupuesto utilizá el enlace oficial generado por el sistema."
     return respuesta_texto
+
+
+def aplicar_guardrail_honestidad_presupuesto(
+    respuesta_texto: str,
+    propuesta_guardada: bool,
+    error_preparar: Optional[str] = None,
+    es_solicitud_presupuesto: bool = False,
+    estado_pendiente: Optional[str] = None,
+) -> str:
+    """
+    Salvaguarda de backend: asegura que el agente no afirme haber guardado una propuesta
+    ni solicite confirmar un presupuesto si la herramienta 'preparar_presupuesto'
+    no se ejecutó exitosamente. Si la propuesta está guardada pero esperando datos del cliente,
+    evita solicitar prematuramente la confirmación definitiva.
+    """
+    if not propuesta_guardada:
+        texto_lower = respuesta_texto.lower()
+        indicadores_propuesta = (
+            "confirmar presupuesto",
+            "propuesta pendiente",
+            "presupuesto pendiente",
+            "registré tu selección",
+            "registramos tu selección",
+            "registré la propuesta",
+            "registramos la propuesta",
+            "registré el presupuesto",
+            "registramos el presupuesto",
+            "propuesta registrada",
+            "presupuesto registrado",
+            "total estimado",
+        )
+        afirma_propuesta = any(ind in texto_lower for ind in indicadores_propuesta)
+
+        if afirma_propuesta or (es_solicitud_presupuesto and ("| cantidad |" in texto_lower or "| producto |" in texto_lower or "propuesta" in texto_lower)):
+            if error_preparar:
+                return (
+                    f"No pudimos registrar la propuesta en el sistema debido al siguiente inconveniente: {error_preparar}. "
+                    "Por favor, revisá los productos y cantidades para que podamos asistirte a armar tu presupuesto."
+                )
+            return (
+                "No se pudo registrar la propuesta en el sistema porque no se ejecutó la preparación técnica correspondiente. "
+                "Por favor, indicá qué prendas y cantidades necesitás para que podamos consultar el catálogo y preparar tu propuesta."
+            )
+        return respuesta_texto
+
+    # Si la propuesta fue guardada pero todavía espera datos del cliente
+    if estado_pendiente == "esperando_datos_cliente":
+        if "CONFIRMAR PRESUPUESTO" in respuesta_texto.upper():
+            respuesta_texto = re.sub(
+                r"(?:Para\s+confirmar[^\.\n]*CONFIRMAR PRESUPUESTO[^\.\n]*\.?|Escrib[ií]\s+exactamente:?\s*[`\"']?CONFIRMAR PRESUPUESTO[`\"']?[^\.\n]*\.?)",
+                "Para avanzar con la propuesta, por favor indicame tu nombre completo y correo electrónico.",
+                respuesta_texto,
+                flags=re.IGNORECASE,
+            ).strip()
+
+    return respuesta_texto
+
 

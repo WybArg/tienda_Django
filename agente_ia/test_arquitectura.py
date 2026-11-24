@@ -274,3 +274,352 @@ class AgenteOrquestadorIntegrationTest(TestCase):
         respuesta = orquestador.conversar("¿Qué remeras tenés en el catálogo?")
         self.assertIn("productos del catálogo", respuesta)
 
+    def test_cinco_frases_obligatorias_clasificacion(self):
+        """
+        Prueba obligatoria de las 5 frases requeridas:
+        1. «Mostrame el presupuesto» -> Consulta (historial-presupuestos)
+        2. «Quiero ver mi presupuesto anterior» -> Consulta (historial-presupuestos)
+        3. «Quiero consultar mi historial» -> Consulta (historial-presupuestos)
+        4. «Quiero modificar mi presupuesto» -> Modificación (modificacion-presupuestos)
+        5. «Quiero cambiar la cantidad de camperas» -> Modificación (modificacion-presupuestos)
+        """
+        selector = SkillSelector()
+
+        # Las 3 primeras deben tratarse como consultas de historial y NO activar modificacion-presupuestos
+        for frase_consulta in [
+            "Mostrame el presupuesto",
+            "Quiero ver mi presupuesto anterior",
+            "Quiero consultar mi historial",
+        ]:
+            skills = [s.name for s in selector.seleccionar_skills(frase_consulta, correo_verificado=True)]
+            self.assertIn(
+                "historial-presupuestos",
+                skills,
+                f"La frase '{frase_consulta}' debe activar historial-presupuestos",
+            )
+            self.assertNotIn(
+                "modificacion-presupuestos",
+                skills,
+                f"La frase de consulta '{frase_consulta}' no debe activar modificacion-presupuestos",
+            )
+
+        # Las 2 últimas deben activar el flujo de modificación
+        for frase_mod in [
+            "Quiero modificar mi presupuesto",
+            "Quiero cambiar la cantidad de camperas",
+        ]:
+            skills = [s.name for s in selector.seleccionar_skills(frase_mod, correo_verificado=True)]
+            self.assertIn(
+                "modificacion-presupuestos",
+                skills,
+                f"La frase '{frase_mod}' debe activar modificacion-presupuestos",
+            )
+
+    def test_frases_adicionales_consulta_historial(self):
+        """
+        Prueba expresiones adicionales de consulta y negaciones de modificación:
+        «mostrame el presupuesto que hice el mes pasado», «¿Qué presupuestos tengo?»,
+        «no quiero modificiar, solo quiero ver mi presupuesto».
+        """
+        selector = SkillSelector()
+
+        for frase in [
+            "mostrame el presupuesto que hice el mes pasado",
+            "¿Qué presupuestos tengo?",
+            "que presupuestos tengo",
+            "no quiero modificiar, solo quiero ver mi presupuesto",
+            "no quiero modificar, solo quiero ver mi presupuesto",
+        ]:
+            skills = [s.name for s in selector.seleccionar_skills(frase, correo_verificado=True)]
+            self.assertIn(
+                "historial-presupuestos",
+                skills,
+                f"La frase '{frase}' debe activar historial-presupuestos",
+            )
+            self.assertNotIn(
+                "modificacion-presupuestos",
+                skills,
+                f"La frase '{frase}' no debe activar modificacion-presupuestos",
+            )
+
+    @patch("agente_ia.services.obtener_cliente_groq")
+    def test_cliente_verificado_mostrame_el_presupuesto_ejecuta_consultar_presupuestos_anteriores(self, mock_obtener_cliente):
+        """
+        Un cliente verificado que escribe «mostrame el presupuesto» activa historial-presupuestos,
+        ejecuta consultar_presupuestos_anteriores y devuelve los datos reales sin ser interceptado por guardrail.
+        """
+        # Crear verificación vigente
+        VerificacionEmailPresupuesto.objects.create(
+            session_key=self.conversacion.session_key,
+            email="walter.y.brun@gmail.com",
+            codigo_hash="hash_test",
+            fecha_expiracion=timezone.now() + timedelta(hours=24),
+            usado=True,
+            verificado=True,
+        )
+
+        # Crear presupuesto previo en la base de datos
+        from agente_ia.models import DetallePresupuesto
+        presupuesto = Presupuesto.objects.create(
+            conversacion=self.conversacion,
+            nombre_cliente="Walter Brun",
+            email_cliente="walter.y.brun@gmail.com",
+            estado="creado",
+        )
+        DetallePresupuesto.objects.create(
+            presupuesto=presupuesto,
+            prenda=self.prenda,
+            nombre_prenda=self.prenda.nombre,
+            precio_unitario=self.prenda.precio,
+            cantidad=2,
+        )
+
+        # Mock de Groq: Primera llamada devuelve tool_call para consultar_presupuestos_anteriores
+        mock_tool_call = MagicMock()
+        mock_tool_call.id = "call_hist_1"
+        mock_tool_call.function.name = "consultar_presupuestos_anteriores"
+        mock_tool_call.function.arguments = json.dumps({})
+
+        mock_resp_1 = MagicMock()
+        mock_resp_1.choices = [MagicMock(message=MagicMock(tool_calls=[mock_tool_call], content=None))]
+
+        # Segunda llamada devuelve el texto con el total del presupuesto consultado
+        mock_resp_2 = MagicMock()
+        mock_resp_2.choices = [MagicMock(message=MagicMock(
+            tool_calls=[],
+            content=f"Encontré tu presupuesto #{presupuesto.id}. Total: $105.000. Incluye: {self.prenda.nombre} x 2.",
+        ))]
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.side_effect = [mock_resp_1, mock_resp_2]
+        mock_obtener_cliente.return_value = mock_groq
+
+        orquestador = AgenteOrquestador(conversacion_id=self.conversacion.id)
+        respuesta = orquestador.conversar("mostrame el presupuesto")
+
+        # Comprobar que contiene el total y el ID real del presupuesto
+        self.assertIn(f"#{presupuesto.id}", respuesta)
+        self.assertIn("105.000", respuesta)
+
+        # Comprobar que NO fue interceptado por el guardrail de modificación
+        self.assertNotIn("No se pudo registrar la modificación", respuesta)
+        self.assertNotIn("qué producto y qué cantidad querés modificar", respuesta)
+
+    @patch("agente_ia.services.obtener_cliente_groq")
+    def test_cliente_no_verificado_no_puede_consultar_presupuestos_anteriores(self, mock_obtener_cliente):
+        """Un cliente no verificado que pide 'mostrame el presupuesto' debe ser guiado a verificar su identidad."""
+        # Sin verificación en la sesión
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock(message=MagicMock(
+            tool_calls=[],
+            content="Para acceder a tus presupuestos anteriores primero necesito verificar tu identidad. ¿Cuál es tu correo?",
+        ))]
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = mock_resp
+        mock_obtener_cliente.return_value = mock_groq
+
+        orquestador = AgenteOrquestador(conversacion_id=self.conversacion.id)
+        respuesta = orquestador.conversar("mostrame el presupuesto")
+
+        self.assertIn("verificar", respuesta.lower())
+        self.assertNotIn("No se pudo registrar la modificación", respuesta)
+
+    @patch("agente_ia.services.obtener_cliente_groq")
+    def test_cliente_verificado_sin_presupuestos_informa_que_no_encontro(self, mock_obtener_cliente):
+        """Un cliente verificado que no tiene presupuestos previos debe recibir mensaje claro."""
+        VerificacionEmailPresupuesto.objects.create(
+            session_key=self.conversacion.session_key,
+            email="sin_presupuestos@gmail.com",
+            codigo_hash="hash_test",
+            fecha_expiracion=timezone.now() + timedelta(hours=24),
+            usado=True,
+            verificado=True,
+        )
+
+        mock_tool_call = MagicMock()
+        mock_tool_call.id = "call_hist_vacio"
+        mock_tool_call.function.name = "consultar_presupuestos_anteriores"
+        mock_tool_call.function.arguments = json.dumps({})
+
+        mock_resp_1 = MagicMock()
+        mock_resp_1.choices = [MagicMock(message=MagicMock(tool_calls=[mock_tool_call], content=None))]
+
+        mock_resp_2 = MagicMock()
+        mock_resp_2.choices = [MagicMock(message=MagicMock(
+            tool_calls=[],
+            content="Tu correo está verificado, pero todavía no encontramos presupuestos anteriores registrados.",
+        ))]
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.side_effect = [mock_resp_1, mock_resp_2]
+        mock_obtener_cliente.return_value = mock_groq
+
+        orquestador = AgenteOrquestador(conversacion_id=self.conversacion.id)
+        respuesta = orquestador.conversar("mostrame el presupuesto")
+
+        self.assertIn("no encontramos presupuestos", respuesta.lower())
+        self.assertNotIn("No se pudo registrar la modificación", respuesta)
+
+    def test_solicitud_directa_cantidades_activa_gestion_presupuestos(self):
+        """Solicitudes directas con productos y cantidades deben activar gestion-presupuestos."""
+        from agente_ia.skill_loader import SkillSelector, registro_skills
+
+        selector = SkillSelector(registro_skills)
+
+        frases_prueba = [
+            "quiero 2 camperas de Nike Club Pro y 1 campera de Jordan",
+            "necesito 3 remeras",
+            "me llevo 2 buzos",
+            "armame una cotización de 4 camperas",
+            "dame 2 camperas Nike",
+        ]
+
+        for frase in frases_prueba:
+            skills = selector.seleccionar_skills(frase)
+            nombres_skills = [s.name for s in skills]
+            self.assertIn(
+                "gestion-presupuestos",
+                nombres_skills,
+                f"La frase '{frase}' no activó gestion-presupuestos.",
+            )
+            herramientas = [t["function"]["name"] for t in registro_skills.obtener_herramientas(skills)]
+            self.assertIn("preparar_presupuesto", herramientas)
+            self.assertIn("consultar_catalogo", herramientas)
+
+    def test_preparar_presupuesto_se_ejecuta_y_guarda_productos_correctos(self):
+        """preparar_presupuesto debe guardar items, cantidades y estado esperando_datos_cliente."""
+        from agente_ia.services import guardar_presupuesto_pendiente
+
+        campera2 = Prenda.objects.create(
+            nombre="Campera Jordan Brooklyn Draft Hombre",
+            categoria="campera",
+            precio=Decimal("40000.00"),
+            stock=5,
+            disponible=True,
+        )
+
+        res = guardar_presupuesto_pendiente(
+            conversacion_id=self.conversacion.id,
+            items=[
+                {"prenda_id": self.prenda.id, "cantidad": 2},
+                {"prenda_id": campera2.id, "cantidad": 1},
+            ],
+        )
+
+        self.assertTrue(res["guardado"])
+        self.assertEqual(len(res["productos"]), 2)
+
+        self.conversacion.refresh_from_db()
+        datos = self.conversacion.datos_presupuesto_pendiente
+
+        self.assertEqual(datos["estado"], "esperando_datos_cliente")
+        self.assertEqual(len(datos["items"]), 2)
+        self.assertEqual(datos["items"][0]["cantidad"], 2)
+        self.assertEqual(datos["items"][1]["cantidad"], 1)
+
+    @patch("agente_ia.services.obtener_cliente_groq")
+    def test_groq_no_puede_afirmar_propuesta_guardada_si_herramienta_no_se_ejecuto(self, mock_obtener_cliente):
+        """Si Groq alucina una tabla de cotización sin ejecutar preparar_presupuesto, se intercepta."""
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock(message=MagicMock(
+            tool_calls=[],
+            content=(
+                "Registré tu selección:\n\n"
+                "| Cantidad | Producto | Precio unitario | Subtotal |\n"
+                "| 2 | Campera Nike Club Pro Hombre | $35.000 | $70.000 |\n"
+                "| Total estimado | | | $70.000 |\n\n"
+                "Esta es una propuesta pendiente. Para confirmarla escribí exactamente: CONFIRMAR PRESUPUESTO"
+            ),
+        ))]
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = mock_resp
+        mock_obtener_cliente.return_value = mock_groq
+
+        orquestador = AgenteOrquestador(conversacion_id=self.conversacion.id)
+        respuesta = orquestador.conversar("quiero 2 camperas Nike")
+
+        self.assertNotIn("CONFIRMAR PRESUPUESTO", respuesta)
+        self.assertIn("no se pudo registrar la propuesta", respuesta.lower())
+
+        self.conversacion.refresh_from_db()
+        self.assertEqual(self.conversacion.datos_presupuesto_pendiente, {})
+
+    def test_propuesta_guardada_sin_datos_cliente_no_se_puede_confirmar(self):
+        """Sin nombre y correo del cliente, la propuesta no puede confirmarse."""
+        from agente_ia.services import (
+            guardar_presupuesto_pendiente,
+            confirmar_presupuesto_pendiente,
+        )
+
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conversacion.id,
+            items=[{"prenda_id": self.prenda.id, "cantidad": 2}],
+        )
+
+        with self.assertRaises(ValidationError) as ctx:
+            confirmar_presupuesto_pendiente(self.conversacion.id)
+
+        self.assertIn("primero necesitamos tu nombre y correo electrónico", str(ctx.exception))
+
+    def test_propuesta_con_datos_cliente_confirmar_presupuesto_crea_presupuesto_definitivo(self):
+        """Con datos guardados y estado esperando_confirmacion, CONFIRMAR PRESUPUESTO crea el presupuesto."""
+        from agente_ia.services import (
+            guardar_presupuesto_pendiente,
+            guardar_datos_cliente_presupuesto,
+            confirmar_presupuesto_pendiente,
+        )
+
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conversacion.id,
+            items=[{"prenda_id": self.prenda.id, "cantidad": 2}],
+        )
+
+        res_datos = guardar_datos_cliente_presupuesto(
+            conversacion_id=self.conversacion.id,
+            nombre="Juan Perez",
+            email="juan.perez@test.com",
+        )
+        self.assertEqual(res_datos["estado"], "esperando_confirmacion")
+
+        presupuesto = confirmar_presupuesto_pendiente(self.conversacion.id)
+        self.assertIsNotNone(presupuesto.id)
+        self.assertEqual(presupuesto.nombre_cliente, "Juan Perez")
+        self.assertEqual(presupuesto.email_cliente, "juan.perez@test.com")
+        self.assertEqual(presupuesto.total, Decimal("100000.00"))
+
+        self.conversacion.refresh_from_db()
+        self.assertEqual(
+            self.conversacion.datos_presupuesto_pendiente["estado"],
+            "confirmado",
+        )
+
+    def test_confirmacion_repetida_no_genera_presupuestos_duplicados(self):
+        """Una segunda confirmación no debe crear presupuestos duplicados."""
+        from agente_ia.services import (
+            guardar_presupuesto_pendiente,
+            guardar_datos_cliente_presupuesto,
+            confirmar_presupuesto_pendiente,
+        )
+
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conversacion.id,
+            items=[{"prenda_id": self.prenda.id, "cantidad": 2}],
+        )
+        guardar_datos_cliente_presupuesto(
+            conversacion_id=self.conversacion.id,
+            nombre="Juan Perez",
+            email="juan.perez@test.com",
+        )
+
+        presupuesto = confirmar_presupuesto_pendiente(self.conversacion.id)
+        cantidad_inicial = Presupuesto.objects.count()
+
+        with self.assertRaises(ValidationError) as ctx:
+            confirmar_presupuesto_pendiente(self.conversacion.id)
+
+        self.assertIn("No hay un presupuesto pendiente de confirmación", str(ctx.exception))
+        self.assertEqual(Presupuesto.objects.count(), cantidad_inicial)
+
+
+

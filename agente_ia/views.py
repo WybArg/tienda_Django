@@ -466,7 +466,18 @@ def enviar_mensaje(request):
         "pasar",
     )
 
-    es_solicitud_modificacion = any(
+    es_negacion_modificacion = bool(
+        re.search(
+            r"\b(?:no\s+(?:quiero|deseo|voy\s+a)\s+(?:modificar|modificiar|cambiar|editar)|"
+            r"no\s+(?:modificar|modificiar|cambiar|editar)|"
+            r"sin\s+(?:modificar|modificiar|cambiar|editar)|"
+            r"no\s+es\s+(?:para\s+)?(?:modificar|cambiar)|"
+            r"tampoco\s+(?:quiero\s+)?(?:modificar|cambiar))\b",
+            mensaje_normalizado,
+        )
+    )
+
+    es_solicitud_modificacion = (not es_negacion_modificacion) and any(
         palabra in mensaje_normalizado
         for palabra in palabras_modificacion
     )

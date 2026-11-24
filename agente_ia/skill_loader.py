@@ -380,6 +380,33 @@ class SkillSelector:
         msg_norm = mensaje.lower().strip()
         skills_seleccionados: Dict[str, Skill] = {}
 
+        # Detección de negación explícita de modificación (ej. "no quiero modificar, solo quiero ver mi presupuesto")
+        es_negacion_modificacion = bool(
+            re.search(
+                r"\b(?:no\s+(?:quiero|deseo|voy\s+a)\s+(?:modificar|modificiar|cambiar|editar)|"
+                r"no\s+(?:modificar|modificiar|cambiar|editar)|"
+                r"sin\s+(?:modificar|modificiar|cambiar|editar)|"
+                r"no\s+es\s+(?:para\s+)?(?:modificar|cambiar)|"
+                r"tampoco\s+(?:quiero\s+)?(?:modificar|cambiar))\b",
+                msg_norm,
+            )
+        )
+
+        # Detección de intención de visualización / consulta de historial de presupuestos
+        patrones_consulta_historial = [
+            r"\b(?:mostra|mostrame|mostranos|mostrar|ver|consultar|revisar|buscar|visualizar|listar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
+            r"\b(?:quiero|deseo|quisiera|podr[ií]a|podr[ií]as|puedo)\b.*\b(?:ver|consultar|revisar|buscar|mostrar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
+            r"\b(?:qu[eé]|cu[aá]les)\b.*\bpresupuestos?\b.*\b(?:tengo|hay|hice|existen|registrad[oa]s?)\b",
+            r"\bpresupuestos?\b.*\b(?:que\s+hice|del\s+mes\s+pasado|de\s+la\s+semana\s+pasada|anteriores?|previos?|pasados?)\b",
+            r"\b(?:mis?\s+presupuestos?\s+(?:anteriores?|previos?|pasados?))\b",
+            r"\bhistorial\b",
+        ]
+        es_intencion_consulta_historial = any(
+            re.search(p, msg_norm) for p in patrones_consulta_historial
+        )
+        if es_negacion_modificacion and any(w in msg_norm for w in ("ver", "presupuesto", "historial", "mostrar")):
+            es_intencion_consulta_historial = True
+
         # 1. Detección de modificación de propuesta o presupuesto anterior
         palabras_modificacion = (
             "modificar", "modificacion", "modificación", "cambiar", "cambio",
@@ -390,16 +417,24 @@ class SkillSelector:
         )
         patron_cambio_cantidad = bool(
             re.search(r"\bde\s+\d+\s+a\s+\d+\b", msg_norm)
-            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|poner|poné|pone|dejar|dejá|deja|quiero)\s+(?:a\s+)?\d+\b", msg_norm)
-            or re.search(r"\b\d+\s+(?:unidades|unid|prendas|camperas|remeras|pantalones)\b", msg_norm)
+            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta)\b.*\b(?:cantidad|unidades?|\d+|camperas|remeras|pantalones|buzos)\b", msg_norm)
+            or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja)\s+\d+\b", msg_norm)
         )
         solicita_modificar_anterior = (
-            any(p in msg_norm for p in palabras_modificacion)
-            and ("presupuesto" in msg_norm or "anterior" in msg_norm or "#" in msg_norm)
+            not es_negacion_modificacion
+            and any(p in msg_norm for p in ("modificar", "modificacion", "modificación", "editar", "cambiar"))
+            and any(ref in msg_norm for ref in ("presupuesto", "anterior", "#", "propuesta"))
+            and not es_intencion_consulta_historial
         )
-        es_modificacion = (
-            (tiene_propuesta_activa and (any(p in msg_norm for p in palabras_modificacion) or patron_cambio_cantidad))
+        solicita_cambio_cantidad = (
+            not es_negacion_modificacion
+            and patron_cambio_cantidad
+            and not es_intencion_consulta_historial
+        )
+        es_modificacion = (not es_negacion_modificacion) and (
+            (tiene_propuesta_activa and not es_intencion_consulta_historial and (any(p in msg_norm for p in palabras_modificacion) or patron_cambio_cantidad))
             or solicita_modificar_anterior
+            or solicita_cambio_cantidad
         )
 
         if es_modificacion:
@@ -417,8 +452,11 @@ class SkillSelector:
             "ver anteriores", "consultar anteriores", "anteriores", "previos",
         )
         palabras_pdf = ("pdf", "descargar", "descarga", "bajar")
-        es_historial = any(ph in msg_norm for ph in palabras_historial)
-        es_pdf = any(pp in msg_norm for pp in palabras_pdf) and ("presupuesto" in msg_norm or "pdf" in msg_norm or "#" in msg_norm)
+        es_historial = (
+            (es_intencion_consulta_historial or any(ph in msg_norm for ph in palabras_historial))
+            and not es_modificacion
+        )
+        es_pdf = any(pp in msg_norm for pp in palabras_pdf) and any(ref in msg_norm for ref in ("presupuesto", "pdf", "#"))
         es_correo = bool(
             re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", msg_norm)
             or "@" in msg_norm
@@ -431,7 +469,7 @@ class SkillSelector:
             or "código" in msg_norm or "codigo" in msg_norm
         )
 
-        if es_historial or es_pdf or es_codigo or es_correo or solicita_modificar_anterior:
+        if es_historial or es_pdf or es_codigo or es_correo:
             s_hist = self.registry.obtener_skill("historial-presupuestos")
             if s_hist:
                 skills_seleccionados[s_hist.name] = s_hist
@@ -442,8 +480,29 @@ class SkillSelector:
             "hacer un presupuesto", "preparar presupuesto", "precio por", "cuánto me saldría",
             "cuanto me saldria", "presupuestar",
         )
+
+        # Reconocer solicitudes directas de productos y cantidades (ej: "quiero 2 camperas...", "necesito 3 remeras", "me llevo 2 buzos")
+        patron_solicitud_cantidades = bool(
+            re.search(
+                r"\b(?:quiero|quisiera|necesito|me\s+llevo|llevo|llevar[ií]a|dame|separame|apartame|armame|haceme|preparame|anotame|comprar|compro|cotizame|cotizar|presupuestar)\b.*?"
+                r"(?:\b\d+\b|\b(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b)\s*"
+                r"(?:de\s+)?(?:camperas?|remeras?|pantalones?|buzos?|camisetas?|prendas?|unidades?|art[ií]culos?|nike|jordan|adidas|topper|ansilta|[a-zA-Z]+)",
+                msg_norm,
+            )
+            and any(
+                item in msg_norm
+                for item in (
+                    "campera", "camperas", "remera", "remeras", "pantalon", "pantalones",
+                    "buzo", "buzos", "camiseta", "camisetas", "prenda", "prendas",
+                    "nike", "jordan", "adidas", "topper", "ansilta", "piuquen",
+                    "crux", "aconcagua", "pampa", "prissa", "brio", "slalom",
+                    "neyun", "nazca", "lef", "aeris",
+                )
+            )
+        )
+
         es_gestion_presupuesto = (
-            any(pp in msg_norm for pp in palabras_presupuesto)
+            (any(pp in msg_norm for pp in palabras_presupuesto) or patron_solicitud_cantidades)
             and not es_modificacion
             and not es_historial
             and not es_pdf

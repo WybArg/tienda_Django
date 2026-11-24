@@ -1218,19 +1218,26 @@ def confirmar_presupuesto_pendiente(conversacion_id):
 
     pendiente = conversacion.datos_presupuesto_pendiente or {}
 
-    if pendiente.get("estado") != "esperando_confirmacion":
+    # Caso 1: No existe una propuesta pendiente
+    if not pendiente or not pendiente.get("items"):
         raise ValidationError(
             "No hay un presupuesto pendiente de confirmación."
         )
 
-    if not conversacion.nombre_cliente.strip():
+    # Caso 2: Existe una propuesta, pero faltan los datos del cliente
+    if (
+        pendiente.get("estado") == "esperando_datos_cliente"
+        or not conversacion.nombre_cliente.strip()
+        or not conversacion.email_cliente.strip()
+    ):
         raise ValidationError(
-            "Falta el nombre del cliente."
+            "Para confirmar el presupuesto primero necesitamos tu nombre y correo electrónico."
         )
 
-    if not conversacion.email_cliente.strip():
+    # Caso 3: La propuesta no está en estado esperando_confirmacion (ej: ya confirmado o cancelado)
+    if pendiente.get("estado") != "esperando_confirmacion":
         raise ValidationError(
-            "Falta el correo electrónico del cliente."
+            "No hay un presupuesto pendiente de confirmación."
         )
 
     items = pendiente.get("items", [])

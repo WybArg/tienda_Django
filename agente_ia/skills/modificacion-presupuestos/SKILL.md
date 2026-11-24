@@ -20,9 +20,10 @@ intents:
 Permitir al cliente realizar cambios en una propuesta de presupuesto pendiente (ajustar cantidades, agregar o remover prendas) o tomar un presupuesto anterior como base para generar una nueva propuesta con precios y stock actuales.
 
 ## Cuándo activar
-- Existe una propuesta pendiente activa en la conversación y el cliente solicita un cambio (cantidades, agregar/quitar prendas).
+- Existe una propuesta pendiente activa en la conversación y el cliente solicita un cambio explícito (cantidades, agregar/quitar prendas).
   Ejemplos: "Cambiá la cantidad de 3 a 2", "Quiero 2 unidades en vez de 3", "Agregá una remera", "Sacá el pantalón", "Modificá la propuesta".
-- El cliente solicita modificar un presupuesto anterior ya verificado (por ejemplo, "Quiero modificar el presupuesto #3").
+- El cliente solicita modificar un presupuesto anterior ya verificado (por ejemplo, "Quiero modificar el presupuesto #3", "Quiero modificar mi presupuesto").
+- NO activar ante solicitudes de solo visualización o consulta («ver», «mostrar», «mostrame el presupuesto», «no quiero modificar»).
 
 ## Herramientas disponibles
 - `modificar_presupuesto`: Actualiza la lista completa de items (`prenda_id` y `cantidad`) y observaciones de la propuesta pendiente en la base de datos.

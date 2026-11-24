@@ -19,9 +19,10 @@ intents:
 Asistir al cliente en la preparación de propuestas de presupuesto comercial para prendas de la tienda, calcular subtotales y totales vigentes, recopilar los datos del cliente (nombre y correo electrónico) y guiarlo hacia el proceso de confirmación explícita.
 
 ## Cuándo activar
-- El cliente expresa interés en cotizar o armar un presupuesto para una o varias prendas.
+- El cliente expresa interés en cotizar o armar un presupuesto nuevo para una o varias prendas.
 - Ejemplos: "Quiero un presupuesto de 3 camperas Nike", "Me armás un presupuesto para 2 remeras?", "Quiero cotizar estos productos".
 - El cliente suministra su nombre y/o correo durante el armado de una propuesta.
+- NO activar ante solicitudes de consulta de presupuestos anteriores o de historial existente («mostrame el presupuesto», «ver mi presupuesto», «qué presupuestos tengo»).
 
 ## Herramientas disponibles
 - `consultar_catalogo`: Para validar identificadores reales (`prenda_id`), precios y stock antes de armar la propuesta.
@@ -35,19 +36,22 @@ Asistir al cliente en la preparación de propuestas de presupuesto comercial par
    - Una propuesta pendiente NO descuenta stock.
    - Una propuesta pendiente NO crea un presupuesto definitivo ni un pedido.
    - NUNCA afirmar que el presupuesto fue creado de forma definitiva. Siempre referirse a él como "propuesta de presupuesto".
-4. **Desglose completo**: Tras preparar la propuesta, mostrar la lista detallada de productos, cantidades, precios unitarios, subtotales y el total calculado por el sistema.
+4. **Desglose completo**: Tras preparar la propuesta con `preparar_presupuesto`, mostrar la lista detallada de productos, cantidades, precios unitarios, subtotales y el total calculado por el sistema.
 5. **Solicitud de datos de contacto**: Solicitar nombre y correo electrónico del cliente para asociarlos a la propuesta mediante `guardar_datos_cliente`.
-6. **Regla de confirmación estricta**:
-   - Informar claramente que para convertir la propuesta en un presupuesto definitivo el cliente debe escribir exactamente:
+6. **Regla de confirmación estricta y orden obligatorio**:
+   - El agente NUNCA debe pedir que se confirme una propuesta que todavía no está en estado `esperando_confirmacion`.
+   - Prohibido indicar la frase `CONFIRMAR PRESUPUESTO` mientras la propuesta esté en estado `esperando_datos_cliente` o si aún no se guardaron nombre y correo.
+   - Recién cuando los datos del cliente se hayan guardado exitosamente con `guardar_datos_cliente` y el estado sea `esperando_confirmacion`, se debe indicar que para convertir la propuesta en un presupuesto definitivo el cliente debe escribir exactamente:
      `CONFIRMAR PRESUPUESTO`
    - Aclarar explícitamente que responder simplemente "sí", "dale", "ok" o "confirmo" NO confirma el presupuesto.
    - El agente NUNCA debe intentar confirmar el presupuesto mediante llamadas a herramientas de Groq; la confirmación es un proceso reservado al backend Python.
 
-## Flujo típico
-1. Identificar prendas y cantidades deseadas.
-2. Consultar catálogo si se desconocen los IDs reales o la disponibilidad.
-3. Invocar `preparar_presupuesto(items=[{"prenda_id": id, "cantidad": cant}])`.
-4. Mostrar desglose con precios y total.
-5. Pedir nombre y correo del cliente (o registrarlo con `guardar_datos_cliente` si ya lo dio).
-6. Indicar que debe escribir `CONFIRMAR PRESUPUESTO` para efectivizarlo.
+## Orden obligatorio del flujo de presupuesto
+El agente debe respetar estrictamente el siguiente orden secuencial:
+1. **Ejecutar `preparar_presupuesto`**: Consultar catálogo para identificar `prenda_id` real e invocar `preparar_presupuesto(items=[{"prenda_id": id, "cantidad": cant}])`.
+2. **Verificar que la propuesta se guardó correctamente**: Comprobar que la respuesta de la herramienta contenga `guardado: True` y presentar el desglose al cliente.
+3. **Solicitar nombre y correo electrónico**: Pedir los datos de contacto al cliente para vincularlos a la propuesta.
+4. **Ejecutar `guardar_datos_cliente`**: Registrar el nombre y correo proporcionados invocando `guardar_datos_cliente(nombre=..., email=...)`.
+5. **Verificar que el estado sea `esperando_confirmacion`**: Comprobar que la herramienta devuelva `estado: "esperando_confirmacion"`.
+6. **Habilitar la confirmación mediante `CONFIRMAR PRESUPUESTO`**: Recién en este paso, invitar al cliente a escribir exactamente `CONFIRMAR PRESUPUESTO` para efectivizar su presupuesto.
 
