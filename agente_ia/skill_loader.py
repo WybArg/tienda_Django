@@ -463,10 +463,12 @@ class SkillSelector:
             or "mi correo" in msg_norm
             or "mi email" in msg_norm
             or "mi mail" in msg_norm
+            or ("correo" in msg_norm and any(w in msg_norm for w in ("reenviar", "lleg", "verific", "código", "codigo")))
         )
         es_codigo = bool(
             re.search(r"\b\d{6}\b", msg_norm)
             or "código" in msg_norm or "codigo" in msg_norm
+            or "reenviar" in msg_norm
         )
 
         if es_historial or es_pdf or es_codigo or es_correo:

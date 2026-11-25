@@ -191,7 +191,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
 """
         return prompt
 
-    def recuperar_historial_mensajes(self, limite: int = 12) -> List[Dict[str, str]]:
+    def recuperar_historial_mensajes(self, limite: int = 6) -> List[Dict[str, str]]:
         """
         Recupera los últimos mensajes de la conversación ordenados cronológicamente.
         """
@@ -415,10 +415,28 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             k in mensaje_normalizado for k in ("presupuesto", "pdf", "presupuestos")
         )
 
+        es_intencion_confirmacion = bool(
+            tiene_propuesta_activa
+            and (not es_solicitud_modificacion)
+            and (not es_solicitud_historial)
+            and (not es_solicitud_descarga)
+            and (
+                re.search(
+                    r"\b(?:confirma|confirmar|confirm[aá]|confirmo|definitivo|definitiva)\b",
+                    mensaje_normalizado,
+                )
+                or re.fullmatch(
+                    r"(?:s[ií]|dale|ok|bueno|de\s+acuerdo|perfecto|listo)[!.,\s]*",
+                    mensaje_normalizado.strip(),
+                )
+            )
+        )
+
         es_solicitud_preparar_presupuesto = bool(
             (not es_solicitud_modificacion)
             and (not es_solicitud_historial)
             and (not es_solicitud_descarga)
+            and (not es_intencion_confirmacion)
             and (
                 any(p in mensaje_normalizado for p in (
                     "presupuesto", "cotizar", "cotizacion", "cotización", "armar presupuesto",
@@ -450,9 +468,17 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         error_modificacion = None
         propuesta_preparada_ejecutada = False
         error_preparar_presupuesto = None
+        datos_cliente_guardados = False
         historial_consultado = False
         mensajes = list(mensajes_contexto)
         herramientas_ejecutadas_set: Set[str] = set()
+
+        es_envio_datos_cliente = bool(
+            tiene_propuesta_activa
+            and re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", mensaje_normalizado)
+            and not es_solicitud_historial
+            and not es_solicitud_descarga
+        )
 
         for intento in range(self.max_intentos):
             llamada_kwargs: Dict[str, Any] = {
@@ -607,25 +633,72 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         })
                         continue
 
-                # Salvaguarda: Solicitud de creación de propuesta sin tool call
+                # Salvaguarda: Solicitud de creación de propuesta sin tool call (o con error previo en preparar_presupuesto)
                 if es_solicitud_preparar_presupuesto and not propuesta_preparada_ejecutada:
                     if intento < 2 and "preparar_presupuesto" in herramientas_permitidas:
+                        if error_preparar_presupuesto:
+                            contenido_reintento = (
+                                f"ERROR al preparar el presupuesto: {error_preparar_presupuesto}. "
+                                "El identificador de prenda utilizado no es válido o la prenda no está disponible en el catálogo. "
+                                "Debes PRIMERO ejecutar la herramienta 'consultar_catalogo' con el nombre de la prenda que el cliente solicitó "
+                                "para obtener su 'prenda_id' real de la base de datos. "
+                                "LUEGO, y solo con el identificador devuelto por el catálogo, invocar 'preparar_presupuesto'. "
+                                "NUNCA uses un 'prenda_id' que no hayas obtenido directamente de 'consultar_catalogo' en esta conversación."
+                            )
+                        else:
+                            contenido_reintento = (
+                                "ERROR: El cliente solicitó preparar un presupuesto o cotización para prendas específicas con cantidades, "
+                                "pero no se ejecutó la herramienta técnica obligatoria 'preparar_presupuesto'. "
+                                "Debes PRIMERO ejecutar 'consultar_catalogo' con el nombre de las prendas solicitadas para obtener sus 'prenda_id' reales, "
+                                "y LUEGO invocar 'preparar_presupuesto' con esos identificadores reales. "
+                                "No respondas en texto ni presentes tablas hasta haber ejecutado la herramienta."
+                            )
+                        mensajes.append(mensaje_modelo)
+                        mensajes.append({
+                            "role": "user",
+                            "content": contenido_reintento,
+                        })
+                        continue
+
+                # Salvaguarda: Cliente envió datos de contacto (correo/nombre) con propuesta pendiente esperando datos
+                if es_envio_datos_cliente and not datos_cliente_guardados and intento < 2 and "guardar_datos_cliente" in herramientas_permitidas:
+                    self.conversacion.refresh_from_db(fields=["datos_presupuesto_pendiente", "nombre_cliente", "email_cliente"])
+                    pendiente_actual = self.conversacion.datos_presupuesto_pendiente or {}
+                    if pendiente_actual.get("estado") == "esperando_datos_cliente":
                         mensajes.append(mensaje_modelo)
                         mensajes.append({
                             "role": "user",
                             "content": (
-                                "ERROR: El cliente solicitó preparar un presupuesto o cotización para prendas específicas con cantidades, "
-                                "pero no se ejecutó la herramienta técnica obligatoria 'preparar_presupuesto'. "
-                                "Debes consultar el catálogo si requieres los IDs reales y luego invocar 'preparar_presupuesto' "
-                                "con los items ([{'prenda_id': id, 'cantidad': cant}]). "
-                                "No respondas en texto ni presentes tablas hasta haber ejecutado la herramienta."
+                                "ERROR: El cliente proporcionó su correo electrónico y/o nombre teniendo una propuesta pendiente "
+                                "en estado 'esperando_datos_cliente', pero no ejecutaste la herramienta obligatoria 'guardar_datos_cliente'. "
+                                "Debes invocar 'guardar_datos_cliente' con su nombre y email reales (o pedirle el dato faltante si no indicó ambos). "
+                                "No afirmes haber vinculado la propuesta sin haber ejecutado 'guardar_datos_cliente'."
                             ),
                         })
                         continue
 
+                # Salvaguarda de honestidad: no afirmar que existe verificación vigente si no está verificada en BD
+                if not correo_verificado:
+                    texto_verif_lower = respuesta_texto.lower()
+                    if any(
+                        frase in texto_verif_lower
+                        for frase in (
+                            "verificación vigente",
+                            "verificacion vigente",
+                            "ya está verificado",
+                            "ya esta verificado",
+                            "no hace falta reenviar",
+                        )
+                    ):
+                        respuesta_texto = (
+                            "Tu correo todavía no está verificado en esta sesión. "
+                            "Para enviarte el código de verificación e iniciar el proceso, por favor indicame tu correo electrónico "
+                            "(tené en cuenta que primero necesitás tener un presupuesto definitivo o confirmar el actual)."
+                        )
+
                 # Salvaguarda de honestidad para creación de presupuestos
                 if not es_solicitud_historial and not es_solicitud_modificacion:
-                    self.conversacion.refresh_from_db(fields=["datos_presupuesto_pendiente"])
+                    self.conversacion.refresh_from_db(fields=["datos_presupuesto_pendiente", "nombre_cliente", "email_cliente"])
                     pendiente_db = self.conversacion.datos_presupuesto_pendiente or {}
                     estado_pendiente_actual = pendiente_db.get("estado")
                     propuesta_realmente_guardada = propuesta_preparada_ejecutada or (
@@ -641,6 +714,20 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         es_solicitud_presupuesto=es_solicitud_preparar_presupuesto,
                         estado_pendiente=estado_pendiente_actual,
                     )
+
+                    if es_intencion_confirmacion and propuesta_realmente_guardada:
+                        if estado_pendiente_actual == "esperando_datos_cliente" or not self.conversacion.nombre_cliente.strip() or not self.conversacion.email_cliente.strip():
+                            respuesta_texto = (
+                                "Tu propuesta de presupuesto ya está guardada, pero antes de confirmarla "
+                                "necesitamos registrar tu nombre completo y correo electrónico. "
+                                "Por favor, indicame ambos datos para habilitar la confirmación."
+                            )
+                        elif estado_pendiente_actual == "esperando_confirmacion":
+                            respuesta_texto = (
+                                "Tu propuesta ya está lista para confirmarse. Recordá que frases como \"sí\" o \"confirmar\" no la confirman automáticamente: "
+                                "para convertirla en un presupuesto definitivo tenés que escribir exactamente:\n\n"
+                                "CONFIRMAR PRESUPUESTO"
+                            )
 
                 # Salvaguarda de honestidad para afirmaciones de modificación no concretadas
                 if es_solicitud_modificacion and not modificacion_ejecutada:
@@ -692,6 +779,10 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                     elif "error" in resultado:
                         error_preparar_presupuesto = resultado["error"]
 
+                if nombre_herramienta == "guardar_datos_cliente":
+                    if resultado.get("guardado"):
+                        datos_cliente_guardados = True
+
                 if fue_mod:
                     modificacion_ejecutada = True
                     if "error" in resultado:
@@ -729,6 +820,17 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         correo_verificado, ctx_verificacion = self.recuperar_contexto_verificacion()
         tiene_propuesta, ctx_propuesta, items_pendientes = self.recuperar_contexto_propuesta_activa()
 
+        # 2b. Atajo conservador: consultas directas de catálogo resueltas por Django sin Groq
+        from .services import resolver_consulta_catalogo_directa
+        respuesta_directa_catalogo = resolver_consulta_catalogo_directa(mensaje_limpio)
+        if respuesta_directa_catalogo is not None:
+            Mensaje.objects.create(
+                conversacion=self.conversacion,
+                tipo="agente",
+                contenido=respuesta_directa_catalogo,
+            )
+            return respuesta_directa_catalogo
+
         # 3. Selección dinámica de Agent Skills pertinentes
         skills_activos = self.selector.seleccionar_skills(
             mensaje=mensaje_limpio,
@@ -750,7 +852,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         )
 
         mensajes_completos = [{"role": "system", "content": prompt_sistema}]
-        mensajes_completos.extend(self.recuperar_historial_mensajes(limite=12))
+        mensajes_completos.extend(self.recuperar_historial_mensajes(limite=6))
 
         # 6. Ejecutar ciclo de Groq con orquestación, herramientas y salvaguardas
         respuesta_final = self.ejecutar_ciclo(

@@ -694,11 +694,16 @@ def generar_presupuesto(
     return presupuesto
 
 
+_cliente_groq = None
+_cliente_groq_api_key = None
+
+
 def obtener_cliente_groq():
     """
-    Crea el cliente para conectarse con Groq.
+    Crea o reutiliza el cliente para conectarse con Groq.
     La clave API se obtiene del archivo .env.
     """
+    global _cliente_groq, _cliente_groq_api_key
 
     api_key = os.getenv("GROQ_API_KEY")
 
@@ -707,10 +712,14 @@ def obtener_cliente_groq():
             "No está configurada la clave API de Groq."
         )
 
-    return OpenAI(
-        api_key=api_key,
-        base_url="https://api.groq.com/openai/v1",
-    )
+    if _cliente_groq is None or _cliente_groq_api_key != api_key:
+        _cliente_groq = OpenAI(
+            api_key=api_key,
+            base_url="https://api.groq.com/openai/v1",
+        )
+        _cliente_groq_api_key = api_key
+
+    return _cliente_groq
 
 
 def consultar_groq(mensaje, instrucciones=""):
@@ -767,6 +776,176 @@ def consultar_catalogo_para_agente(termino=""):
         "mensaje": "Productos encontrados en el catálogo real.",
         "productos": prendas,
     }
+
+
+def _formatear_precio_ar(precio_valor):
+    """Formatea un precio numérico/string al estilo argentino (ej: $15.000)."""
+    try:
+        dec = Decimal(str(precio_valor))
+    except Exception:
+        return f"${precio_valor}"
+    entero = int(dec)
+    decimales = dec - entero
+    entero_fmt = f"{entero:,}".replace(",", ".")
+    if decimales == 0:
+        return f"${entero_fmt}"
+    centavos = f"{decimales:.2f}".split(".")[1]
+    return f"${entero_fmt},{centavos}"
+
+
+def _formatear_respuesta_catalogo(productos, titulo_intro):
+    """Construye una respuesta clara y natural manteniendo el formato del chat."""
+    lineas = [titulo_intro, ""]
+    for idx, p in enumerate(productos, 1):
+        precio_fmt = _formatear_precio_ar(p["precio"])
+        stock = p["stock"]
+        unidad_txt = "unidad" if stock == 1 else "unidades"
+        lineas.append(f"**{idx}. {p['nombre']}**")
+        if p.get("descripcion"):
+            lineas.append(f"- {p['descripcion']}")
+        lineas.append(f"- Precio: **{precio_fmt}**")
+        lineas.append(f"- Stock: {stock} {unidad_txt}")
+        lineas.append("")
+    lineas.append("Si querés consultar por otro producto o armar un presupuesto, avisame.")
+    return "\n".join(lineas).strip()
+
+
+def resolver_consulta_catalogo_directa(mensaje):
+    """
+    Resuelve consultas directas y simples del catálogo (categorías, catálogo general,
+    precio o stock de un producto nombrado) directamente desde Django sin llamar a Groq.
+    Retorna el texto de respuesta si aplica de forma conservadora, o None para derivar a Groq.
+    """
+    texto = str(mensaje or "").strip()
+    if not texto:
+        return None
+
+    msg_norm = texto.lower()
+
+    # 1. Exclusiones conservadoras: cualquier señal de presupuesto, modificación,
+    # historial, recomendación, asesoramiento, atributos no soportados o referencia ambigua -> Groq.
+    exclusiones = (
+        "presupuesto", "cotizar", "cotizacion", "cotización", "comprar", "compro",
+        "carrito", "pago", "pagos", "mercado pago", "envio", "envios", "envíos",
+        "cuota", "cuotas", "confirmar", "cancelar",
+        "modificar", "modificacion", "modificación", "cambiar", "cambio",
+        "agregar", "quitar", "sacar", "eliminar",
+        "historial", "anteriores", "previos", "pasados", "pdf", "descargar",
+        "bajar", "codigo", "código", "verific", "reenviar", "@",
+        "recomend", "conviene", "mejor", "actividad fisica", "actividad física",
+        "invierno", "verano", "otoño", "primavera", "escalada", "trekking",
+        "running", "esqui", "esquí", "snowboard", "conjunto", "combinar",
+        "para que", "para qué", "sirve", "diferencia", "compar", "ayuda",
+        "talle", "talles", "color", "colores", "descuento", "descuentos",
+        "promocion", "promoción", "promo", "local", "horario", "horarios", "retirar",
+    )
+    if any(ex in msg_norm for ex in exclusiones):
+        return None
+
+    # Excluir solicitudes con cantidades explícitas (posible armado de presupuesto)
+    if re.search(
+        r"\b(?:quiero|quisiera|necesito|me\s+llevo|llevo|dame|separame|apartame|armame|haceme|preparame|anotame)\b"
+        r".*?(?:\b\d+\b|\b(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b)",
+        msg_norm,
+    ):
+        return None
+
+    # Excluir referencias anafóricas que dependen del historial de conversación
+    if re.search(
+        r"\b(?:este|esta|ese|esa|aquel|aquella)\s+(?:producto|prenda|remera|campera|pantal[oó]n|buzo|art[ií]culo)\b"
+        r"|\b(?:el\s+primero|la\s+primera|el\s+segundo|la\s+segunda|el\s+otro|la\s+otra)\b",
+        msg_norm,
+    ):
+        return None
+
+    # 2. Detección de consulta directa de precio o stock de un producto nombrado
+    match_producto = (
+        re.search(
+            r"(?:cu[aá]nto\s+(?:cuesta|sale|vale)|qu[eé]\s+precio\s+tiene|precio\s+de(?:l|\s+la)?|valor\s+de(?:l|\s+la)?)\s+(.+)",
+            msg_norm,
+        )
+        or re.search(
+            r"(?:cu[aá]nto\s+stock\s+(?:queda|hay|tiene|tienen)\s+de(?:l|\s+la)?|hay\s+stock\s+de(?:l|\s+la)?|tienen\s+stock\s+de(?:l|\s+la)?|stock\s+de(?:l|\s+la)?)\s+(.+)",
+            msg_norm,
+        )
+    )
+    if match_producto:
+        termino = re.sub(r"[?!.,;]+$", "", match_producto.group(1)).strip()
+        termino = re.sub(r"^(?:la|el|las|los|un|una)\s+", "", termino).strip()
+        if termino and termino not in ("producto", "prenda", "articulo", "artículo"):
+            res = consultar_catalogo_para_agente(termino=termino)
+            if not res["encontrado"]:
+                termino_sin_cat = re.sub(
+                    r"\b(?:remeras?|camisetas?|camperas?|pantal[oó]n|pantalones|buzos?|prendas?)\b",
+                    "",
+                    termino,
+                ).strip()
+                if termino_sin_cat and len(termino_sin_cat) >= 3:
+                    res = consultar_catalogo_para_agente(termino=termino_sin_cat)
+            if res["encontrado"]:
+                return _formatear_respuesta_catalogo(
+                    res["productos"],
+                    "Acá tenés la información actualizada de precio y stock:",
+                )
+            # Si no hubo coincidencia exacta, derivar a Groq para mayor flexibilidad
+            return None
+
+    # 3. Detección de listado por categoría
+    mapa_categorias = {
+        "remera": ("remeras", "remeras"),
+        "remeras": ("remeras", "remeras"),
+        "camiseta": ("remeras", "remeras"),
+        "camisetas": ("remeras", "remeras"),
+        "pantalon": ("pantalones", "pantalones"),
+        "pantalón": ("pantalones", "pantalones"),
+        "pantalones": ("pantalones", "pantalones"),
+        "campera": ("camperas", "camperas"),
+        "camperas": ("camperas", "camperas"),
+        "buzo": ("buzos", "buzos"),
+        "buzos": ("buzos", "buzos"),
+        "calzado": ("calzado", "calzado"),
+        "accesorio": ("accesorios", "accesorios"),
+        "accesorios": ("accesorios", "accesorios"),
+    }
+
+    intencion_ver_listado = bool(
+        re.search(
+            r"\b(?:ver|mostrar|mostrame|mostranos|tienen|ten[eé]s|hay|disponibles?|stock|cat[aá]logo|venden|ofrecen)\b",
+            msg_norm,
+        )
+    )
+
+    if intencion_ver_listado:
+        for palabra, (cat_valor, cat_label) in mapa_categorias.items():
+            if re.search(rf"\b{re.escape(palabra)}\b", msg_norm):
+                res = consultar_catalogo_para_agente(termino=cat_valor)
+                if not res["encontrado"] and cat_valor.endswith("s"):
+                    # Fallback al singular por si el nombre contiene la palabra aunque la categoría sea 'otros'
+                    res = consultar_catalogo_para_agente(termino=cat_valor[:-1])
+                if not res["encontrado"]:
+                    return (
+                        f"En este momento no tenemos {cat_label} disponibles con stock en la tienda. "
+                        "Si querés, podés consultarme por otras categorías como remeras, camperas o pantalones."
+                    )
+                return _formatear_respuesta_catalogo(
+                    res["productos"],
+                    f"Con gusto te muestro las opciones de {cat_label} disponibles en la tienda:",
+                )
+
+        # Catálogo general (ej: "¿Qué productos tienen disponibles?", "Ver catálogo")
+        if re.search(
+            r"\b(?:productos?|prendas?|ropa|cat[aá]logo|art[ií]culos?|todo)\b",
+            msg_norm,
+        ):
+            prendas = buscar_prendas(termino="", limite=20)
+            if not prendas:
+                return "En este momento no hay prendas disponibles con stock en la tienda."
+            return _formatear_respuesta_catalogo(
+                prendas,
+                "Estas son las prendas disponibles actualmente en la tienda:",
+            )
+
+    return None
 
 def guardar_presupuesto_pendiente(
     conversacion_id,

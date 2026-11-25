@@ -270,8 +270,8 @@ class AgenteOrquestadorIntegrationTest(TestCase):
         mock_obtener_cliente.return_value = mock_groq
 
         orquestador = AgenteOrquestador(conversacion_id=self.conversacion.id)
-        # Consulta explícitamente informativa de catálogo
-        respuesta = orquestador.conversar("¿Qué remeras tenés en el catálogo?")
+        # Consulta de recomendación de catálogo que pasa por Groq (solo catalogo-productos + atencion-cliente)
+        respuesta = orquestador.conversar("¿Qué ropa me recomendás para actividad física?")
         self.assertIn("productos del catálogo", respuesta)
 
     def test_cinco_frases_obligatorias_clasificacion(self):
@@ -620,6 +620,153 @@ class AgenteOrquestadorIntegrationTest(TestCase):
 
         self.assertIn("No hay un presupuesto pendiente de confirmación", str(ctx.exception))
         self.assertEqual(Presupuesto.objects.count(), cantidad_inicial)
+
+    def _crear_mock_groq_texto(self, contenido):
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock(message=MagicMock(tool_calls=[], content=contenido))]
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = mock_resp
+        return mock_groq
+
+    def test_confirmacion_lenguaje_natural_con_propuesta_sin_datos_pide_datos_y_no_error_preparacion(self):
+        """Si hay propuesta en esperando_datos_cliente y el cliente dice 'si confirma como presupuesto definitivo', no debe decir que faltó preparar."""
+        from agente_ia.services import guardar_presupuesto_pendiente
+
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conversacion.id,
+            items=[{"prenda_id": self.prenda.id, "cantidad": 2}],
+        )
+
+        mock_groq = self._crear_mock_groq_texto("¿Querés que lo confirme como presupuesto definitivo?")
+
+        orquestador = AgenteOrquestador(
+            conversacion_id=self.conversacion.id,
+            cliente_groq=mock_groq,
+        )
+        respuesta = orquestador.conversar("si confirma como presupuesto definitivo")
+
+        self.assertNotIn("no se ejecutó la preparación técnica", respuesta.lower())
+        self.assertIn("nombre", respuesta.lower())
+        self.assertIn("correo", respuesta.lower())
+
+    def test_confirmacion_lenguaje_natural_con_datos_guardados_indica_confirmar_presupuesto_exacto(self):
+        """Si la propuesta está en esperando_confirmacion y el cliente dice 'si confirma como presupuesto definitivo', debe guiar a escribir CONFIRMAR PRESUPUESTO."""
+        from agente_ia.services import (
+            guardar_presupuesto_pendiente,
+            guardar_datos_cliente_presupuesto,
+        )
+
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conversacion.id,
+            items=[{"prenda_id": self.prenda.id, "cantidad": 2}],
+        )
+        guardar_datos_cliente_presupuesto(
+            conversacion_id=self.conversacion.id,
+            nombre="Ariel Test",
+            email="ariel@test.com",
+        )
+
+        mock_groq = self._crear_mock_groq_texto("Listo, ya quedó confirmado.")
+
+        orquestador = AgenteOrquestador(
+            conversacion_id=self.conversacion.id,
+            cliente_groq=mock_groq,
+        )
+        respuesta = orquestador.conversar("si confirma como presupuesto definitivo")
+
+        self.assertNotIn("no se ejecutó la preparación técnica", respuesta.lower())
+        self.assertIn("CONFIRMAR PRESUPUESTO", respuesta)
+
+    def test_guardrail_no_permite_afirmar_verificacion_vigente_sin_verificacion_real(self):
+        """Si correo_verificado es False, el orquestador no debe dejar pasar una respuesta que afirme que existe verificación vigente."""
+        mock_groq = self._crear_mock_groq_texto(
+            "Tu correo ya tiene una verificación vigente dentro de esta sesión, ¡no hace falta reenviar el código!"
+        )
+
+        orquestador = AgenteOrquestador(
+            conversacion_id=self.conversacion.id,
+            cliente_groq=mock_groq,
+        )
+        respuesta = orquestador.conversar("no le llego el correo, podrias reenviar")
+
+        self.assertNotIn("verificación vigente", respuesta.lower())
+        self.assertIn("todavía no está verificado", respuesta.lower())
+
+    def test_selector_activa_historial_ante_pedido_reenvio_correo(self):
+        """Ante 'no le llego el correo, podrias reenviar', debe activarse historial-presupuestos para habilitar herramientas de verificación."""
+        from agente_ia.skill_loader import SkillSelector, registro_skills
+
+        selector = SkillSelector(registro_skills)
+        skills = selector.seleccionar_skills("no le llego el correo, podrias reenviar")
+        nombres = [s.name for s in skills]
+        self.assertIn("historial-presupuestos", nombres)
+
+    def test_consultas_directas_catalogo_no_llaman_a_groq(self):
+        """Las consultas simples de categorías, precio y catálogo general se resuelven desde Django sin llamar a Groq."""
+        remera = Prenda.objects.create(
+            nombre="Remera Aeris M/l Polartec Delta",
+            descripcion="Remera técnica",
+            categoria="remeras",
+            precio=Decimal("15000.00"),
+            stock=31,
+            disponible=True,
+        )
+        pantalon = Prenda.objects.create(
+            nombre="Pantalón Brio 2",
+            descripcion="Pantalón trekking",
+            categoria="pantalones",
+            precio=Decimal("75000.00"),
+            stock=11,
+            disponible=True,
+        )
+
+        mock_groq = self._crear_mock_groq_texto("No debería llamarse")
+        orquestador = AgenteOrquestador(
+            conversacion_id=self.conversacion.id,
+            cliente_groq=mock_groq,
+        )
+
+        resp_remeras = orquestador.conversar("Quiero ver las remeras")
+        self.assertIn("Remera Aeris", resp_remeras)
+        self.assertIn("$15.000", resp_remeras)
+
+        resp_pantalones = orquestador.conversar("Mostrame los pantalones")
+        self.assertIn("Pantalón Brio 2", resp_pantalones)
+        self.assertIn("$75.000", resp_pantalones)
+
+        resp_precio = orquestador.conversar("¿Cuánto cuesta la Remera Aeris?")
+        self.assertIn("Remera Aeris", resp_precio)
+        self.assertIn("$15.000", resp_precio)
+        self.assertIn("31 unidades", resp_precio)
+
+        resp_buzos = orquestador.conversar("Quiero ver los buzos")
+        self.assertIn("no tenemos buzos disponibles", resp_buzos.lower())
+
+        resp_general = orquestador.conversar("¿Qué productos tienen disponibles?")
+        self.assertIn("Campera Deportiva Pro", resp_general)
+        self.assertIn("Remera Aeris", resp_general)
+
+        mock_groq.chat.completions.create.assert_not_called()
+        self.assertGreaterEqual(self.conversacion.mensajes.count(), 10)
+
+    def test_consultas_complejas_y_ambiguas_siguen_usando_groq(self):
+        """Recomendaciones, asesoramiento, presupuestos y referencias ambiguas deben seguir pasando por Groq."""
+        consultas_groq = [
+            "Busco ropa para hacer actividad física, ¿qué me recomendás?",
+            "Necesito un conjunto para invierno",
+            "¿Cuánto stock queda de este producto?",
+            "Quiero preparar un presupuesto de tres camperas",
+        ]
+        for consulta in consultas_groq:
+            mock_groq = self._crear_mock_groq_texto("Respuesta de Groq")
+            orquestador = AgenteOrquestador(
+                conversacion_id=self.conversacion.id,
+                cliente_groq=mock_groq,
+            )
+            orquestador.conversar(consulta)
+            mock_groq.chat.completions.create.assert_called()
+
+
 
 
 
