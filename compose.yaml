@@ -8,6 +8,27 @@ services:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      AGENTE_IA_PROVIDER: ollama
     volumes:
       - .:/app
     restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama
+    container_name: tienda_ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ollama_data:

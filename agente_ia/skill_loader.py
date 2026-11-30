@@ -242,6 +242,24 @@ HERRAMIENTAS_ESQUEMAS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "consultar_propuesta_actual": {
+        "type": "function",
+        "function": {
+            "name": "consultar_propuesta_actual",
+            "description": (
+                "Consulta y muestra la propuesta de presupuesto que se está armando "
+                "actualmente en la conversación activa. Devuelve los productos, cantidades, "
+                "precios unitarios, subtotales y el total actual. No requiere verificación "
+                "de correo electrónico."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    },
 }
 
 
@@ -392,6 +410,41 @@ class SkillSelector:
             )
         )
 
+        # Detección de referencia explícita a la propuesta actual / en curso
+        patrones_propuesta_actual = [
+            r"\b(?:actual|actuales|de\s+ahora|de\s+ahora\s+mismo|por\s+el\s+momento|hasta\s+ahora)\b",
+            r"\b(?:lo\s+que\s+llevamos|cu[aá]nto\s+llevamos|qu[eé]\s+llevamos|cu[aá]nto\s+va|cuanto\s+va)\b",
+            r"\b(?:estamos\s+armando|estoy\s+armando|armamos|armando)\b",
+            r"\b(?:esta\s+propuesta|este\s+presupuesto|la\s+propuesta\s+actual|el\s+presupuesto\s+actual)\b",
+            r"\b(?:qu[eé]\s+productos?\s+tengo|cu[aá]l\s+es\s+el\s+total|total\s+de\s+(?:mi\s+)?propuesta)\b",
+            r"\b(?:mostra|mostrame|mostrar|ver|consultar|revisar)\b.*\b(?:la\s+propuesta|esta\s+propuesta|propuesta\s+actual|lo\s+que\s+llevamos|el\s+total)\b",
+            r"\b(?:propuesta\s+pendiente|presupuesto\s+pendiente)\b",
+            r"\b(?:presupuesto|propuesta)\b.*\b(?:que\s+tengo\b(?!\s+(?:hecho|hice|anterior)))",
+        ]
+        es_referencia_actual = any(
+            re.search(p, msg_norm) for p in patrones_propuesta_actual
+        )
+
+        es_referencia_historial = (
+            any(ph in msg_norm for ph in ("anterior", "anteriores", "previo", "previos", "pasado", "pasados", "historial", "que hice", "mes pasado", "semana pasada"))
+            or "mis presupuestos" in msg_norm
+        )
+
+        es_negacion_historial = bool(
+            re.search(r"\bno\s+(?:quiero|deseo|busco)\s+(?:los\s+)?(?:presupuestos?\s+)?(?:anteriores?|previos?|historial)\b", msg_norm)
+            or re.search(r"\bno\s+(?:los\s+)?(?:anteriores?|previos?)\b", msg_norm)
+        )
+
+        es_consulta_propuesta_actual = (
+            (es_referencia_actual or (
+                tiene_propuesta_activa
+                and any(w in msg_norm for w in ("mostra", "mostrame", "mostrar", "ver", "revisar", "consultar", "cuanto", "cuánto", "total", "llevamos"))
+                and any(w in msg_norm for w in ("presupuesto", "propuesta", "llevamos", "total", "productos"))
+                and not es_referencia_historial
+            ))
+            and not (es_referencia_historial and not es_negacion_historial)
+        )
+
         # Detección de intención de visualización / consulta de historial de presupuestos
         patrones_consulta_historial = [
             r"\b(?:mostra|mostrame|mostranos|mostrar|ver|consultar|revisar|buscar|visualizar|listar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
@@ -401,10 +454,12 @@ class SkillSelector:
             r"\b(?:mis?\s+presupuestos?\s+(?:anteriores?|previos?|pasados?))\b",
             r"\bhistorial\b",
         ]
-        es_intencion_consulta_historial = any(
-            re.search(p, msg_norm) for p in patrones_consulta_historial
+        es_intencion_consulta_historial = (
+            any(re.search(p, msg_norm) for p in patrones_consulta_historial)
+            and not es_consulta_propuesta_actual
+            and not es_negacion_historial
         )
-        if es_negacion_modificacion and any(w in msg_norm for w in ("ver", "presupuesto", "historial", "mostrar")):
+        if es_negacion_modificacion and any(w in msg_norm for w in ("ver", "presupuesto", "historial", "mostrar")) and not es_consulta_propuesta_actual and not es_negacion_historial:
             es_intencion_consulta_historial = True
 
         # 1. Detección de modificación de propuesta o presupuesto anterior
@@ -419,6 +474,17 @@ class SkillSelector:
             re.search(r"\bde\s+\d+\s+a\s+\d+\b", msg_norm)
             or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta)\b.*\b(?:cantidad|unidades?|\d+|camperas|remeras|pantalones|buzos)\b", msg_norm)
             or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja)\s+\d+\b", msg_norm)
+        )
+        patron_modificacion_explicita = bool(
+            re.search(
+                r"\b(?:modificar|modificame|modificá|modifica|cambiar|cambiame|cambiá|cambia|editar|editame|actualizar|corregir|ajustar)\b.*?\b(?:propuesta|presupuesto|pedido|cotizaci[oó]n|cantidad|producto|prenda)\b|"
+                r"\b(?:sacar|sacame|sacá|saca|quitar|quitame|quitá|quita|eliminar|eliminá|elimina|borrar)\b.*?\b(?:producto|prenda|remera|campera|pantal[oó]n|buzo|camiseta|unidad|unidades|\d+|uno|un|una)\b|"
+                r"\b(?:dej[aá]|dejar|pon[eé]|poner)\b.*?\b(?:solamente|solo|unidad|unidades|\d+)\b|"
+                r"\b(?:agreg[aá]|agregar|sum[aá]|sumar)\b.*?\b(?:producto|prenda|remera|campera|pantal[oó]n|buzo|camiseta|otro|otra|m[aá]s|\d+)\b|"
+                r"\bcambi[aá](?:r)?\s+(?:la\s+)?cantidad\b|"
+                r"\b(?:puedo|podr[ií]a|quisiera|quiero)\s+modificar\b",
+                msg_norm,
+            )
         )
         solicita_modificar_anterior = (
             not es_negacion_modificacion
@@ -435,6 +501,7 @@ class SkillSelector:
             (tiene_propuesta_activa and not es_intencion_consulta_historial and (any(p in msg_norm for p in palabras_modificacion) or patron_cambio_cantidad))
             or solicita_modificar_anterior
             or solicita_cambio_cantidad
+            or patron_modificacion_explicita
         )
 
         if es_modificacion:
@@ -453,17 +520,24 @@ class SkillSelector:
         )
         palabras_pdf = ("pdf", "descargar", "descarga", "bajar")
         es_historial = (
-            (es_intencion_consulta_historial or any(ph in msg_norm for ph in palabras_historial))
+            (es_intencion_consulta_historial or (any(ph in msg_norm for ph in palabras_historial) and not es_consulta_propuesta_actual))
             and not es_modificacion
+            and not es_consulta_propuesta_actual
+            and not es_negacion_historial
         )
         es_pdf = any(pp in msg_norm for pp in palabras_pdf) and any(ref in msg_norm for ref in ("presupuesto", "pdf", "#"))
+        es_datos_cliente = tiene_propuesta_activa and (
+            "@" in msg_norm or "me llamo" in msg_norm or "mi nombre" in msg_norm or "mi correo" in msg_norm
+        )
         es_correo = bool(
-            re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", msg_norm)
-            or "@" in msg_norm
-            or "mi correo" in msg_norm
-            or "mi email" in msg_norm
-            or "mi mail" in msg_norm
-            or ("correo" in msg_norm and any(w in msg_norm for w in ("reenviar", "lleg", "verific", "código", "codigo")))
+            (not tiene_propuesta_activa or not es_datos_cliente) and (
+                re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", msg_norm)
+                or "@" in msg_norm
+                or "mi correo" in msg_norm
+                or "mi email" in msg_norm
+                or "mi mail" in msg_norm
+                or ("correo" in msg_norm and any(w in msg_norm for w in ("reenviar", "lleg", "verific", "código", "codigo")))
+            )
         )
         es_codigo = bool(
             re.search(r"\b\d{6}\b", msg_norm)
@@ -476,11 +550,23 @@ class SkillSelector:
             if s_hist:
                 skills_seleccionados[s_hist.name] = s_hist
 
+        # Si el cliente solicita ver/consultar la propuesta actual
+        if es_consulta_propuesta_actual:
+            s_gest = self.registry.obtener_skill("gestion-presupuestos")
+            if s_gest:
+                skills_seleccionados[s_gest.name] = s_gest
+            if tiene_propuesta_activa:
+                s_mod = self.registry.obtener_skill("modificacion-presupuestos")
+                if s_mod:
+                    skills_seleccionados[s_mod.name] = s_mod
+
         # 3. Detección de armado o cotización de presupuestos nuevos
         palabras_presupuesto = (
             "presupuesto", "cotizar", "cotizacion", "cotización", "armar presupuesto",
-            "hacer un presupuesto", "preparar presupuesto", "precio por", "cuánto me saldría",
-            "cuanto me saldria", "presupuestar",
+            "armame un presupuesto", "armame el presupuesto", "hacer un presupuesto",
+            "haceme un presupuesto", "preparar presupuesto", "preparame un presupuesto",
+            "armame la propuesta", "armar la propuesta", "armalo", "armamelo", "preparamelo",
+            "precio por", "cuánto me saldría", "cuanto me saldria", "presupuestar",
         )
 
         # Reconocer solicitudes directas de productos y cantidades (ej: "quiero 2 camperas...", "necesito 3 remeras", "me llevo 2 buzos")

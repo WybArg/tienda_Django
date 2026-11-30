@@ -99,6 +99,7 @@ def aplicar_guardrail_honestidad_modificacion(
     modificacion_ejecutada: bool,
     error_modificacion: Optional[str] = None,
     es_solicitud_modificacion: bool = True,
+    tiene_propuesta_activa: bool = True,
 ) -> str:
     """
     Asegura que el modelo no afirme falsamente haber guardado una modificación
@@ -107,6 +108,13 @@ def aplicar_guardrail_honestidad_modificacion(
     """
     if not es_solicitud_modificacion or modificacion_ejecutada:
         return respuesta_texto
+
+    if not tiene_propuesta_activa:
+        return (
+            "Actualmente no tenés ninguna propuesta de presupuesto pendiente guardada en esta conversación para modificar. "
+            "La consulta anterior fue un cálculo informativo de precios. "
+            "Si querés, podés pedirme que te arme una propuesta de presupuesto formal con las prendas y cantidades que elijas para confirmarla."
+        )
 
     palabras_afirmacion = (
         "modifiqué", "he modificado", "se modificó", "actualicé",

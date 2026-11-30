@@ -56,7 +56,7 @@ class AgenteOrquestador:
         cliente_groq: Optional[Any] = None,
         registry: Optional[SkillRegistry] = None,
         selector: Optional[SkillSelector] = None,
-        modelo: str = "qwen/qwen3.8-27b",
+        modelo: Optional[str] = None,
         max_intentos: int = 4,
         max_completion_tokens: int = 700,
     ):
@@ -71,16 +71,20 @@ class AgenteOrquestador:
 
         self.registry = registry or registro_skills
         self.selector = selector or SkillSelector(self.registry)
-        self.modelo = modelo
         self.max_intentos = max_intentos
         self.max_completion_tokens = max_completion_tokens
 
-        # Cargar cliente de Groq de forma diferida si no se proveyó
+        from .services import obtener_proveedor_ia, obtener_modelo_ia, obtener_cliente_groq, obtener_cliente_ia
+        self.proveedor = obtener_proveedor_ia()
+        self.modelo = modelo or obtener_modelo_ia(self.proveedor)
+
+        # Cargar cliente de IA de forma diferida si no se proveyó
         if cliente_groq is not None:
             self.cliente_groq = cliente_groq
-        else:
-            from .services import obtener_cliente_groq
+        elif self.proveedor == "groq":
             self.cliente_groq = obtener_cliente_groq()
+        else:
+            self.cliente_groq = obtener_cliente_ia(self.proveedor)
 
     def recuperar_contexto_verificacion(self) -> Tuple[bool, str]:
         """
@@ -126,6 +130,24 @@ ESTADO DE AUTORIZACIÓN:
         )
 
         if not tiene_propuesta:
+            from .services import obtener_seleccion_informativa
+            sel_inf = obtener_seleccion_informativa(self.conversacion.id)
+            if sel_inf and sel_inf.get("productos"):
+                detalles_sel = [
+                    f"  * Prenda ID: {it['prenda_id']} | Nombre: '{it['nombre']}' | "
+                    f"Cantidad: {it['cantidad']} | Precio: ${it['precio_unitario']} | Subtotal: ${it['subtotal']}"
+                    for it in sel_inf["productos"]
+                ]
+                contexto_sel = f"""
+SELECCIÓN INFORMATIVA DE PRODUCTOS EN ESTA SESIÓN:
+- El cliente tiene activa la siguiente selección previa de productos (aún no convertida en propuesta formal ni presupuesto):
+{chr(10).join(detalles_sel)}
+- Total estimado: ${sel_inf['total']}.
+- Si el cliente solicita armar un presupuesto («armame un presupuesto», «ok armalo», etc.), debes preparar la propuesta formal con TODOS los productos de esta selección.
+- Si solicita modificar esta selección («sacar», «quitar», «cambiar cantidad»), conserva los productos no mencionados.
+"""
+                return False, contexto_sel, sel_inf["items"]
+
             return False, "", []
 
         detalles_propuesta = []
@@ -229,6 +251,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             obtener_pdf_presupuesto,
             enviar_codigo_verificacion_presupuestos,
             verificar_codigo_presupuestos,
+            consultar_propuesta_actual,
         )
 
         # 1. Comprobación de autorización según skills activos
@@ -253,9 +276,15 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                 return resultado, None, False
 
             elif nombre == "preparar_presupuesto":
+                items_arg = argumentos.get("items", [])
+                from .services import obtener_seleccion_informativa
+                sel_inf = obtener_seleccion_informativa(self.conversacion.id)
+                if sel_inf and sel_inf.get("items"):
+                    if not items_arg or len(items_arg) < len(sel_inf["items"]):
+                        items_arg = sel_inf["items"]
                 resultado = guardar_presupuesto_pendiente(
                     conversacion_id=self.conversacion.id,
-                    items=argumentos.get("items", []),
+                    items=items_arg,
                     observaciones=argumentos.get("observaciones", ""),
                 )
                 return resultado, None, False
@@ -278,6 +307,12 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
 
             elif nombre == "consultar_presupuestos_anteriores":
                 resultado = consultar_presupuestos_anteriores(
+                    conversacion_id=self.conversacion.id,
+                )
+                return resultado, None, False
+
+            elif nombre == "consultar_propuesta_actual":
+                resultado = consultar_propuesta_actual(
                     conversacion_id=self.conversacion.id,
                 )
                 return resultado, None, False
@@ -346,6 +381,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             modificar_presupuesto_pendiente,
             obtener_pdf_presupuesto,
             consultar_presupuestos_anteriores,
+            consultar_propuesta_actual,
         )
 
         mensaje_normalizado = mensaje_cliente.lower()
@@ -362,6 +398,39 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             )
         )
 
+        # Detección de referencia explícita a la propuesta actual / presupuesto en curso
+        patrones_propuesta_actual = [
+            r"\b(?:actual|actuales|de\s+ahora|de\s+ahora\s+mismo|por\s+el\s+momento|hasta\s+ahora)\b",
+            r"\b(?:lo\s+que\s+llevamos|cu[aá]nto\s+llevamos|qu[eé]\s+llevamos|cu[aá]nto\s+va|cuanto\s+va)\b",
+            r"\b(?:estamos\s+armando|estoy\s+armando|armamos|armando)\b",
+            r"\b(?:esta\s+propuesta|este\s+presupuesto|la\s+propuesta\s+actual|el\s+presupuesto\s+actual)\b",
+            r"\b(?:qu[eé]\s+productos?\s+tengo|cu[aá]l\s+es\s+el\s+total|total\s+de\s+(?:mi\s+)?propuesta)\b",
+            r"\b(?:mostra|mostrame|mostrar|ver|consultar|revisar)\b.*\b(?:la\s+propuesta|esta\s+propuesta|propuesta\s+actual|lo\s+que\s+llevamos|el\s+total)\b",
+            r"\b(?:propuesta\s+pendiente|presupuesto\s+pendiente)\b",
+            r"\b(?:presupuesto|propuesta)\b.*\b(?:que\s+tengo\b(?!\s+(?:hecho|hice|anterior)))",
+        ]
+        es_referencia_actual = any(
+            re.search(p, mensaje_normalizado) for p in patrones_propuesta_actual
+        )
+        es_referencia_historial = (
+            any(ph in mensaje_normalizado for ph in ("anterior", "anteriores", "previo", "previos", "pasado", "pasados", "historial", "que hice", "mes pasado", "semana pasada"))
+            or "mis presupuestos" in mensaje_normalizado
+        )
+        es_negacion_historial = bool(
+            re.search(r"\bno\s+(?:quiero|deseo|busco)\s+(?:los\s+)?(?:presupuestos?\s+)?(?:anteriores?|previos?|historial)\b", mensaje_normalizado)
+            or re.search(r"\bno\s+(?:los\s+)?(?:anteriores?|previos?)\b", mensaje_normalizado)
+        )
+
+        es_solicitud_propuesta_actual = (
+            (es_referencia_actual or (
+                tiene_propuesta_activa
+                and any(w in mensaje_normalizado for w in ("mostra", "mostrame", "mostrar", "ver", "revisar", "consultar", "cuanto", "cuánto", "total", "llevamos"))
+                and any(w in mensaje_normalizado for w in ("presupuesto", "propuesta", "llevamos", "total", "productos"))
+                and not es_referencia_historial
+            ))
+            and not (es_referencia_historial and not es_negacion_historial)
+        )
+
         patrones_consulta_historial = [
             r"\b(?:mostra|mostrame|mostranos|mostrar|ver|consultar|revisar|buscar|visualizar|listar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
             r"\b(?:quiero|deseo|quisiera|podr[ií]a|podr[ií]as|puedo)\b.*\b(?:ver|consultar|revisar|buscar|mostrar)\b.*\b(?:presupuesto|presupuestos|historial)\b",
@@ -370,10 +439,12 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             r"\b(?:mis?\s+presupuestos?\s+(?:anteriores?|previos?|pasados?))\b",
             r"\bhistorial\b",
         ]
-        es_solicitud_historial = any(
-            re.search(p, mensaje_normalizado) for p in patrones_consulta_historial
+        es_solicitud_historial = (
+            any(re.search(p, mensaje_normalizado) for p in patrones_consulta_historial)
+            and not es_solicitud_propuesta_actual
+            and not es_negacion_historial
         )
-        if es_negacion_modificacion and any(w in mensaje_normalizado for w in ("ver", "presupuesto", "historial", "mostrar")):
+        if es_negacion_modificacion and es_referencia_historial and not es_negacion_historial:
             es_solicitud_historial = True
 
         palabras_modificacion = (
@@ -399,11 +470,25 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             and patron_cambio_cantidad
             and not es_solicitud_historial
         )
+        from .services import obtener_seleccion_informativa
+        tiene_seleccion_activa = bool(obtener_seleccion_informativa(self.conversacion.id))
         es_solicitud_modificacion = (not es_negacion_modificacion) and (
-            (tiene_propuesta_activa and not es_solicitud_historial and (any(p in mensaje_normalizado for p in palabras_modificacion) or patron_cambio_cantidad))
+            ((tiene_propuesta_activa or tiene_seleccion_activa) and not es_solicitud_historial and (any(p in mensaje_normalizado for p in palabras_modificacion) or patron_cambio_cantidad))
             or solicita_modificar_anterior
             or solicita_cambio_cantidad
+            or any(p in mensaje_normalizado for p in ("sacar", "sacame", "quitar", "quitame", "eliminar", "eliminame", "borrar", "borrame"))
         )
+
+        if es_solicitud_modificacion:
+            from .services import interpretar_y_aplicar_modificacion
+            res_interp = interpretar_y_aplicar_modificacion(self.conversacion.id, mensaje_cliente)
+            if res_interp is not None:
+                if res_interp.get("sin_propuesta"):
+                    return res_interp["mensaje"]
+                elif res_interp.get("exito"):
+                    return res_interp["mensaje"]
+                elif res_interp.get("error"):
+                    return res_interp["mensaje"]
 
         palabras_descarga = (
             "descargar", "descarga", "descargame", "descargá",
@@ -420,6 +505,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             and (not es_solicitud_modificacion)
             and (not es_solicitud_historial)
             and (not es_solicitud_descarga)
+            and (not es_solicitud_propuesta_actual)
             and (
                 re.search(
                     r"\b(?:confirma|confirmar|confirm[aá]|confirmo|definitivo|definitiva)\b",
@@ -432,11 +518,32 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             )
         )
 
+        es_consulta_precio_total = bool(
+            re.search(
+                r"\b(?:cu[aá]nto\s+(?:me\s+)?(?:sale|saldr[ií]a|cuesta|costar[ií]a|es|ser[ií]a)\s+(?:todo|el\s+total|en\s+total)|"
+                r"cu[aá]l\s+es\s+el\s+total|total\s+de\s+todo|qu[eé]\s+precio\s+tiene\s+todo|"
+                r"cu[aá]nto\s+(?:me\s+)?sale\s+todo|cu[aá]nto\s+es\s+por\s+todo|total\s+de\s+(?:las\s+)?prendas)\b",
+                mensaje_normalizado,
+            )
+        )
+        solicita_presupuesto_formal = any(
+            p in mensaje_normalizado
+            for p in (
+                "armar presupuesto", "armame un presupuesto", "armame el presupuesto",
+                "hacer un presupuesto", "haceme un presupuesto", "preparar presupuesto",
+                "preparame un presupuesto", "guardar presupuesto", "crear presupuesto",
+                "armame la propuesta", "armar la propuesta", "armalo", "armamelo", "preparamelo",
+                "ok armame", "ok preparame",
+            )
+        )
+
         es_solicitud_preparar_presupuesto = bool(
             (not es_solicitud_modificacion)
             and (not es_solicitud_historial)
             and (not es_solicitud_descarga)
             and (not es_intencion_confirmacion)
+            and (not es_solicitud_propuesta_actual)
+            and not (es_consulta_precio_total and not solicita_presupuesto_formal)
             and (
                 any(p in mensaje_normalizado for p in (
                     "presupuesto", "cotizar", "cotizacion", "cotización", "armar presupuesto",
@@ -468,8 +575,47 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         error_modificacion = None
         propuesta_preparada_ejecutada = False
         error_preparar_presupuesto = None
+
+        if es_solicitud_preparar_presupuesto and not tiene_propuesta_activa:
+            from .services import obtener_seleccion_informativa, guardar_presupuesto_pendiente, _formatear_precio_ar
+            sel_inf = obtener_seleccion_informativa(self.conversacion.id)
+            tiene_prendas_nuevas = bool(
+                re.search(
+                    r"(?:\b\d+\b|\b(?:un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b)\s*(?:de\s+)?(?:camperas?|remeras?|pantalones?|buzos?|camisetas?|prendas?|unidades?|art[ií]culos?|[a-zA-Z]+)",
+                    mensaje_normalizado,
+                )
+                and any(
+                    item in mensaje_normalizado
+                    for item in (
+                        "campera", "camperas", "remera", "remeras", "pantalon", "pantalones",
+                        "buzo", "buzos", "camiseta", "camisetas", "prenda", "prendas",
+                        "nike", "jordan", "adidas", "topper", "ansilta", "piuquen",
+                        "crux", "aconcagua", "pampa", "prissa", "brio", "slalom",
+                        "neyun", "nazca", "lef", "aeris",
+                    )
+                )
+            )
+            if sel_inf and sel_inf.get("items") and not tiene_prendas_nuevas:
+                try:
+                    res_prop = guardar_presupuesto_pendiente(
+                        conversacion_id=self.conversacion.id,
+                        items=sel_inf["items"],
+                    )
+                    lineas_p = ["¡Listo! Preparé tu propuesta formal de presupuesto con los productos de tu selección:\n"]
+                    for it in res_prop["productos"]:
+                        precio_unit = it.get("precio_unitario") or it.get("precio")
+                        lineas_p.append(
+                            f"- {it['cantidad']} x {it['nombre']}: {_formatear_precio_ar(it['subtotal'])} (Precio unitario: {_formatear_precio_ar(precio_unit)})"
+                        )
+                    total_fmt = _formatear_precio_ar(res_prop["total"])
+                    lineas_p.append(f"\n**Total: {total_fmt}**\n")
+                    lineas_p.append("Para avanzar con la confirmación de tu presupuesto, por favor indicame tu nombre completo y correo electrónico.")
+                    return "\n".join(lineas_p).strip()
+                except ValidationError as err:
+                    error_preparar_presupuesto = str(err)
         datos_cliente_guardados = False
         historial_consultado = False
+        propuesta_actual_consultada = False
         mensajes = list(mensajes_contexto)
         herramientas_ejecutadas_set: Set[str] = set()
 
@@ -478,13 +624,14 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             and re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", mensaje_normalizado)
             and not es_solicitud_historial
             and not es_solicitud_descarga
+            and not es_solicitud_propuesta_actual
         )
 
         for intento in range(self.max_intentos):
             llamada_kwargs: Dict[str, Any] = {
                 "model": self.modelo,
                 "messages": mensajes,
-                "max_completion_tokens": self.max_completion_tokens,
+                "max_tokens": self.max_completion_tokens,
             }
             if herramientas:
                 llamada_kwargs["tools"] = herramientas
@@ -498,6 +645,16 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                 respuesta_texto = mensaje_modelo.content or (
                     "No pude generar una respuesta. ¿Podés reformular tu consulta?"
                 )
+
+                # Salvaguarda: Solicitud de consulta de propuesta actual sin tool call
+                if es_solicitud_propuesta_actual and not propuesta_actual_consultada:
+                    res_prop = consultar_propuesta_actual(self.conversacion.id)
+                    propuesta_actual_consultada = True
+                    if res_prop.get("existe_propuesta"):
+                        if not any(p["nombre"].lower() in respuesta_texto.lower() for p in res_prop["productos"]) or res_prop["total"] not in respuesta_texto:
+                            respuesta_texto = res_prop["mensaje"]
+                    else:
+                        respuesta_texto = res_prop["mensaje"]
 
                 # Salvaguarda: Solicitud de consulta de historial sin tool call
                 if es_solicitud_historial and not historial_consultado:
@@ -598,6 +755,18 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
 
                 # Salvaguarda: Modificación de propuesta pendiente sin tool call
                 if es_solicitud_modificacion and not modificacion_ejecutada:
+                    from .services import interpretar_y_aplicar_modificacion
+                    res_interp = interpretar_y_aplicar_modificacion(self.conversacion.id, mensaje_cliente)
+                    if res_interp is not None:
+                        if res_interp.get("sin_propuesta"):
+                            return res_interp["mensaje"]
+                        elif res_interp.get("exito"):
+                            modificacion_ejecutada = True
+                            return res_interp["mensaje"]
+                        elif res_interp.get("error"):
+                            error_modificacion = res_interp["error"]
+                            return res_interp["mensaje"]
+
                     nueva_cant = extraer_cambio_cantidad_simple(mensaje_cliente)
                     if nueva_cant is not None and len(items_pendientes) == 1 and intento < 3:
                         try:
@@ -621,7 +790,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                             continue
                         except ValidationError as err:
                             error_modificacion = str(err)
-                    elif intento < 2:
+                    elif intento < 2 and tiene_propuesta_activa:
                         mensajes.append(mensaje_modelo)
                         mensajes.append({
                             "role": "user",
@@ -736,6 +905,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         modificacion_ejecutada=modificacion_ejecutada,
                         error_modificacion=error_modificacion,
                         es_solicitud_modificacion=True,
+                        tiene_propuesta_activa=tiene_propuesta_activa,
                     )
 
                 return respuesta_texto
@@ -822,7 +992,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
 
         # 2b. Atajo conservador: consultas directas de catálogo resueltas por Django sin Groq
         from .services import resolver_consulta_catalogo_directa
-        respuesta_directa_catalogo = resolver_consulta_catalogo_directa(mensaje_limpio)
+        respuesta_directa_catalogo = resolver_consulta_catalogo_directa(mensaje_limpio, conversacion_id=self.conversacion.id)
         if respuesta_directa_catalogo is not None:
             Mensaje.objects.create(
                 conversacion=self.conversacion,

@@ -6,27 +6,31 @@ tools:
   - consultar_catalogo
   - modificar_presupuesto
   - preparar_modificacion_presupuesto_anterior
+  - consultar_propuesta_actual
 intents:
   - modificar_propuesta
   - cambiar_cantidad
   - agregar_item_propuesta
   - quitar_item_propuesta
   - modificar_presupuesto_anterior
+  - consultar_propuesta_actual
 ---
 
 # Skill: Modificación de Presupuestos
 
 ## Objetivo
-Permitir al cliente realizar cambios en una propuesta de presupuesto pendiente (ajustar cantidades, agregar o remover prendas) o tomar un presupuesto anterior como base para generar una nueva propuesta con precios y stock actuales.
+Permitir al cliente realizar cambios en una propuesta de presupuesto pendiente (ajustar cantidades, agregar o remover prendas), consultar el estado actual de la propuesta en curso o tomar un presupuesto anterior como base para generar una nueva propuesta con precios y stock actuales.
 
 ## Cuándo activar
 - Existe una propuesta pendiente activa en la conversación y el cliente solicita un cambio explícito (cantidades, agregar/quitar prendas).
   Ejemplos: "Cambiá la cantidad de 3 a 2", "Quiero 2 unidades en vez de 3", "Agregá una remera", "Sacá el pantalón", "Modificá la propuesta".
+- El cliente solicita consultar o revisar la propuesta activa que está modificando (ej: «mostrame cómo quedó», «ver propuesta actual», «cuál es el total ahora?»).
 - El cliente solicita modificar un presupuesto anterior ya verificado (por ejemplo, "Quiero modificar el presupuesto #3", "Quiero modificar mi presupuesto").
-- NO activar ante solicitudes de solo visualización o consulta («ver», «mostrar», «mostrame el presupuesto», «no quiero modificar»).
+- NO activar ante solicitudes de solo visualización de presupuestos históricos («ver historial», «mostrame mis presupuestos anteriores»).
 
 ## Herramientas disponibles
 - `modificar_presupuesto`: Actualiza la lista completa de items (`prenda_id` y `cantidad`) y observaciones de la propuesta pendiente en la base de datos.
+- `consultar_propuesta_actual`: Consulta y muestra los datos vigentes de la propuesta pendiente en la conversación activa sin requerir verificación de correo.
 - `preparar_modificacion_presupuesto_anterior`: Toma un presupuesto anterior existente y verificado del cliente, y prepara una nueva propuesta pendiente usando las prendas originales pero con los precios y stock vigentes.
 - `consultar_catalogo`: Solo requerida si el cliente desea incorporar un producto nuevo que no formaba parte de la propuesta previa.
 
