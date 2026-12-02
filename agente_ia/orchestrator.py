@@ -120,8 +120,15 @@ ESTADO DE AUTORIZACIÓN:
 
     def recuperar_contexto_propuesta_activa(self) -> Tuple[bool, str, List[Dict[str, Any]]]:
         """
-        Recupera los datos de la propuesta de presupuesto pendiente si existe en la conversación.
+        Recupera los datos de la propuesta de presupuesto pendiente si existe en la conversación,
+        incluyendo talles, selección informativa, solicitudes pendientes de talle y último catálogo consultado.
         """
+        from .services import (
+            obtener_seleccion_informativa,
+            obtener_ultimo_catalogo_consultado,
+            obtener_solicitud_pendiente_talle,
+        )
+
         pendiente = self.conversacion.datos_presupuesto_pendiente or {}
         items_pendientes = pendiente.get("items", [])
         estado_pendiente = pendiente.get("estado")
@@ -129,12 +136,38 @@ ESTADO DE AUTORIZACIÓN:
             items_pendientes and estado_pendiente in ("esperando_confirmacion", "esperando_datos_cliente")
         )
 
+        bloques_extra = []
+        ult_cat = obtener_ultimo_catalogo_consultado(self.conversacion.id)
+        if ult_cat and ult_cat.get("productos"):
+            prods_cat_txt = [
+                f"  * Prenda ID: {p['prenda_id']} | Nombre: '{p['nombre']}' | "
+                f"Talles: {', '.join(p.get('talles_disponibles', [])) or 'Único'}"
+                for p in ult_cat["productos"][:5]
+            ]
+            bloques_extra.append(
+                f"\nÚLTIMO CATÁLOGO CONSULTADO EN ESTA SESIÓN:\n"
+                f"{chr(10).join(prods_cat_txt)}\n"
+                f"- Si el cliente hace referencia breve a estas prendas ('agregá una', 'esa remera en azul', 'qué talles tiene'), utilizá estas prendas o pedí aclaración si hay varias opciones.\n"
+            )
+
+        sol_pend = obtener_solicitud_pendiente_talle(self.conversacion.id)
+        if sol_pend:
+            bloques_extra.append(
+                f"\nSOLICITUD PENDIENTE DE TALLE:\n"
+                f"- Prenda ID: {sol_pend['prenda_id']} | Nombre: '{sol_pend['nombre']}' | "
+                f"Cantidad solicitada: {sol_pend['cantidad']} | Acción: {sol_pend['accion']}\n"
+                f"- Talles disponibles: {', '.join(sol_pend.get('talles_disponibles', []))}\n"
+                f"- Si el cliente indica un talle o distribuye cantidades por talle, invocá la herramienta correspondiente conservando este producto.\n"
+            )
+
+        extra_ctx = "".join(bloques_extra)
+
         if not tiene_propuesta:
-            from .services import obtener_seleccion_informativa
             sel_inf = obtener_seleccion_informativa(self.conversacion.id)
             if sel_inf and sel_inf.get("productos"):
                 detalles_sel = [
-                    f"  * Prenda ID: {it['prenda_id']} | Nombre: '{it['nombre']}' | "
+                    f"  * Prenda ID: {it['prenda_id']} | Nombre: '{it['nombre']}'"
+                    f"{' | Talle: ' + it['talle'] if it.get('talle') and it['talle'] != 'Único' else ''} | "
                     f"Cantidad: {it['cantidad']} | Precio: ${it['precio_unitario']} | Subtotal: ${it['subtotal']}"
                     for it in sel_inf["productos"]
                 ]
@@ -145,20 +178,24 @@ SELECCIÓN INFORMATIVA DE PRODUCTOS EN ESTA SESIÓN:
 - Total estimado: ${sel_inf['total']}.
 - Si el cliente solicita armar un presupuesto («armame un presupuesto», «ok armalo», etc.), debes preparar la propuesta formal con TODOS los productos de esta selección.
 - Si solicita modificar esta selección («sacar», «quitar», «cambiar cantidad»), conserva los productos no mencionados.
-"""
+{extra_ctx}"""
                 return False, contexto_sel, sel_inf["items"]
 
-            return False, "", []
+            return False, extra_ctx, []
 
         detalles_propuesta = []
         for it in items_pendientes:
             p_id = it.get("prenda_id")
             cant = it.get("cantidad")
+            talle = it.get("talle", "")
+            v_id = it.get("variante_id")
             prenda = Prenda.objects.filter(id=p_id).first()
             if prenda:
                 subt = prenda.precio * cant
+                talle_str = f" | Talle: {talle}" if talle and talle != "Único" else ""
+                var_str = f" | Variante ID: {v_id}" if v_id else ""
                 detalles_propuesta.append(
-                    f"  * Prenda ID: {prenda.id} | Nombre: '{prenda.nombre}' | "
+                    f"  * Prenda ID: {prenda.id}{var_str} | Nombre: '{prenda.nombre}'{talle_str} | "
                     f"Cantidad actual: {cant} | Precio unitario vigente: ${prenda.precio} | Subtotal: ${subt}"
                 )
 
@@ -169,10 +206,10 @@ PROPUESTA DE PRESUPUESTO PENDIENTE ACTUAL EN SISTEMA{orig_str}:
 - Hay una propuesta pendiente activa en estado '{estado_pendiente}'.
 - Productos actualmente incluidos en la propuesta pendiente:
 {chr(10).join(detalles_propuesta)}
-- Para modificar cantidades o productos de esta propuesta pendiente, ES OBLIGATORIO llamar a la herramienta 'modificar_presupuesto'.
-- Si el cliente solicita cambiar la cantidad de una prenda ya presente (por ejemplo, cambiar de 3 a 2), utilizá DIRECTAMENTE su Prenda ID indicado arriba con la nueva cantidad en la lista 'items' de 'modificar_presupuesto'. No consultes el catálogo para prendas que ya están en la propuesta.
+- Para modificar cantidades, talles o productos de esta propuesta pendiente, ES OBLIGATORIO llamar a la herramienta 'modificar_presupuesto'.
+- Si el cliente solicita cambiar la cantidad o el talle de una prenda ya presente, utilizá DIRECTAMENTE su Prenda ID (y 'talle' / 'nuevo_talle') en 'modificar_presupuesto'. No consultes el catálogo para prendas que ya están en la propuesta.
 - NUNCA afirmes que modificaste la propuesta sin haber ejecutado exitosamente la herramienta 'modificar_presupuesto'.
-"""
+{extra_ctx}"""
         return True, contexto, items_pendientes
 
     def construir_prompt_sistema(
@@ -271,8 +308,17 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         try:
             if nombre == "consultar_catalogo":
                 resultado = consultar_catalogo_para_agente(
-                    termino=argumentos.get("termino", "")
+                    termino=argumentos.get("termino", ""),
+                    talle=argumentos.get("talle"),
+                    color=argumentos.get("color"),
                 )
+                if resultado.get("encontrado") and resultado.get("productos"):
+                    from .services import guardar_ultimo_catalogo_consultado
+                    guardar_ultimo_catalogo_consultado(
+                        self.conversacion.id,
+                        termino=argumentos.get("termino", ""),
+                        productos=resultado["productos"],
+                    )
                 return resultado, None, False
 
             elif nombre == "preparar_presupuesto":
@@ -298,10 +344,26 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                 return resultado, None, True
 
             elif nombre == "guardar_datos_cliente":
+                nom_arg = str(argumentos.get("nombre", "") or "").strip()
+                email_arg = str(argumentos.get("email", "") or "").strip()
+                ultimo_msg = getattr(self, "_ultimo_mensaje_usuario", "") or ""
+                if ultimo_msg and (
+                    nom_arg.lower() in ("", "cliente", "usuario", "nombre")
+                    or email_arg.lower() in ("", "cliente@example.com", "ejemplo@example.com", "tu@email.com")
+                ):
+                    m_email = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", ultimo_msg)
+                    if m_email:
+                        email_arg = m_email.group(0).strip()
+                        resto = ultimo_msg.replace(email_arg, " ")
+                        resto = re.sub(r"(?i)\b(?:mi\s+nombre\s+es|mi\s+correo\s+es|mi\s+email\s+es|mi\s+mail\s+es|soy|nombre|correo|email|mail|mi|es|y)\b[:\s]*", " ", resto)
+                        resto = re.sub(r"[,;:\.\-]+", " ", resto)
+                        resto = re.sub(r"\s+", " ", resto).strip()
+                        if resto and len(resto) >= 3:
+                            nom_arg = resto
                 resultado = guardar_datos_cliente_presupuesto(
                     conversacion_id=self.conversacion.id,
-                    nombre=argumentos.get("nombre", ""),
-                    email=argumentos.get("email", ""),
+                    nombre=nom_arg,
+                    email=email_arg,
                 )
                 return resultado, None, False
 
@@ -448,20 +510,31 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             es_solicitud_historial = True
 
         palabras_modificacion = (
-            "modificar", "modificacion", "modificación", "cambiar", "cambio",
-            "cambios", "editar", "edicion", "edición", "actualizar", "actualizacion",
-            "actualización", "corregir", "correccion", "corrección", "rehacer",
-            "retomar", "recuperar", "ajustar", "ajuste", "ajustes", "reemplazar",
-            "sustituir", "poner", "dejar", "quitar", "eliminar", "sacar", "agregar", "pasar",
+            "modificar", "modificá", "modificame", "modifica", "modificacion", "modificación",
+            "cambiar", "cambiá", "cambiame", "cambia", "cambio", "cambios",
+            "editar", "editá", "editame", "edicion", "edición",
+            "actualizar", "actualizá", "actualizacion", "actualización",
+            "corregir", "corregí", "correccion", "corrección", "rehacer",
+            "retomar", "recuperar", "ajustar", "ajustá", "ajuste", "ajustes",
+            "reemplazar", "reemplazá", "sustituir",
+            "poner", "poné", "pone", "dejar", "dejá", "dejame", "deja",
+            "quitar", "quitá", "quitame", "quita",
+            "eliminar", "eliminá", "eliminame", "elimina",
+            "sacar", "sacá", "sacame", "saca",
+            "agregar", "agregá", "agregame", "agrega",
+            "sumar", "sumá", "sumame", "suma",
+            "aumentar", "aumentá", "aumentame", "aumenta",
+            "subir", "subí", "subime", "reducir", "reducí", "reducime",
+            "pasar", "pasá", "pasame",
         )
         patron_cambio_cantidad = bool(
             re.search(r"\bde\s+\d+\s+a\s+\d+\b", mensaje_normalizado)
-            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta)\b.*\b(?:cantidad|unidades?|\d+|camperas|remeras|pantalones|buzos)\b", mensaje_normalizado)
-            or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja)\s+\d+\b", mensaje_normalizado)
+            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta|aumentar|aumentá|subir|subí|reducir|reducí)\b.*\b(?:cantidad|unidades?|talle|color|\d+|camperas|remeras|pantalones|buzos)\b", mensaje_normalizado)
+            or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja|aumentar|aumentá|subir|subí)\s+(?:a\s+)?(?:\d+|un|una|uno|dos|tres|cuatro|cinco)\b", mensaje_normalizado)
         )
         solicita_modificar_anterior = (
             not es_negacion_modificacion
-            and any(p in mensaje_normalizado for p in ("modificar", "modificacion", "modificación", "editar", "cambiar"))
+            and any(p in mensaje_normalizado for p in ("modificar", "modificá", "modificame", "modificacion", "modificación", "editar", "cambiar", "cambiá", "cambiame"))
             and any(ref in mensaje_normalizado for ref in ("presupuesto", "anterior", "#", "propuesta"))
             and not es_solicitud_historial
         )
@@ -476,18 +549,14 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             ((tiene_propuesta_activa or tiene_seleccion_activa) and not es_solicitud_historial and (any(p in mensaje_normalizado for p in palabras_modificacion) or patron_cambio_cantidad))
             or solicita_modificar_anterior
             or solicita_cambio_cantidad
-            or any(p in mensaje_normalizado for p in ("sacar", "sacame", "quitar", "quitame", "eliminar", "eliminame", "borrar", "borrame"))
+            or any(p in mensaje_normalizado for p in ("sacar", "sacame", "sacá", "quitar", "quitame", "quitá", "eliminar", "eliminame", "eliminá", "borrar", "borrame"))
         )
 
         if es_solicitud_modificacion:
             from .services import interpretar_y_aplicar_modificacion
             res_interp = interpretar_y_aplicar_modificacion(self.conversacion.id, mensaje_cliente)
             if res_interp is not None:
-                if res_interp.get("sin_propuesta"):
-                    return res_interp["mensaje"]
-                elif res_interp.get("exito"):
-                    return res_interp["mensaje"]
-                elif res_interp.get("error"):
+                if res_interp.get("sin_propuesta") or res_interp.get("exito") or res_interp.get("error") or res_interp.get("mensaje"):
                     return res_interp["mensaje"]
 
         palabras_descarga = (
@@ -604,8 +673,9 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                     lineas_p = ["¡Listo! Preparé tu propuesta formal de presupuesto con los productos de tu selección:\n"]
                     for it in res_prop["productos"]:
                         precio_unit = it.get("precio_unitario") or it.get("precio")
+                        talle_lbl = f" (Talle {it['talle']})" if it.get("talle") and it["talle"] != "Único" else ""
                         lineas_p.append(
-                            f"- {it['cantidad']} x {it['nombre']}: {_formatear_precio_ar(it['subtotal'])} (Precio unitario: {_formatear_precio_ar(precio_unit)})"
+                            f"- {it['cantidad']} x {it['nombre']}{talle_lbl}: {_formatear_precio_ar(it['subtotal'])} (Precio unitario: {_formatear_precio_ar(precio_unit)})"
                         )
                     total_fmt = _formatear_precio_ar(res_prop["total"])
                     lineas_p.append(f"\n**Total: {total_fmt}**\n")
@@ -616,6 +686,8 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         datos_cliente_guardados = False
         historial_consultado = False
         propuesta_actual_consultada = False
+        productos_catalogo_turno: List[Dict[str, Any]] = []
+        error_falta_talle = False
         mensajes = list(mensajes_contexto)
         herramientas_ejecutadas_set: Set[str] = set()
 
@@ -631,8 +703,10 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             llamada_kwargs: Dict[str, Any] = {
                 "model": self.modelo,
                 "messages": mensajes,
-                "max_tokens": self.max_completion_tokens,
+                "max_tokens": max(self.max_completion_tokens, 1500) if self.proveedor == "ollama" else self.max_completion_tokens,
             }
+            if self.proveedor == "ollama":
+                llamada_kwargs["reasoning_effort"] = "none"
             if herramientas:
                 llamada_kwargs["tools"] = herramientas
                 llamada_kwargs["tool_choice"] = "auto"
@@ -751,6 +825,12 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                                 respuesta_texto = str(err)
 
                 # Salvaguarda: Neutralizar enlaces ficticios o alucinados
+                if re.search(r"esper(?:ar|á|a)\s+10\s+minutos", respuesta_texto, re.IGNORECASE):
+                    respuesta_texto = (
+                        "Te enviamos un código de verificación a tu correo electrónico. "
+                        "Por favor, ingresá ese código aquí para continuar."
+                    )
+
                 respuesta_texto = aplicar_guardrail_enlaces_pdf(respuesta_texto, es_solicitud_descarga)
 
                 # Salvaguarda: Modificación de propuesta pendiente sin tool call
@@ -802,8 +882,42 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         })
                         continue
 
+                # Detectar si el agente está preguntando por el talle requerido antes de guardar la propuesta
+                pregunta_talle_en_curso = bool(
+                    error_falta_talle
+                    or re.search(
+                        r"\b(?:qu[eé]\s+talle|cu[aá]l\s+talle|talles?\s+disponibles?|indic[aá].*talle|eleg[ií].*talle|seleccion[aá].*talle)\b",
+                        respuesta_texto,
+                        re.IGNORECASE,
+                    )
+                )
+                if pregunta_talle_en_curso:
+                    from .services import obtener_solicitud_pendiente_talle, guardar_solicitud_pendiente_talle
+                    if not obtener_solicitud_pendiente_talle(self.conversacion.id) and productos_catalogo_turno:
+                        # Identificar prenda candidata si hay 1 o coincide con el mensaje del cliente
+                        prenda_cand = None
+                        if len(productos_catalogo_turno) == 1:
+                            prenda_cand = productos_catalogo_turno[0]
+                        else:
+                            for pc in productos_catalogo_turno:
+                                pal = [w for w in re.split(r"[\s/®\-_]+", pc["nombre"].lower()) if len(w) >= 4]
+                                if any(w in mensaje_normalizado for w in pal):
+                                    prenda_cand = pc
+                                    break
+                        if prenda_cand:
+                            mapa_num = {"un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
+                            m_cant = re.search(r"\b(\d+|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b", mensaje_normalizado)
+                            cant_req = int(m_cant.group(1)) if (m_cant and m_cant.group(1).isdigit()) else mapa_num.get(m_cant.group(1), 1) if m_cant else 1
+                            guardar_solicitud_pendiente_talle(
+                                self.conversacion.id,
+                                prenda_id=prenda_cand["id"],
+                                cantidad=cant_req,
+                                accion="preparar",
+                                talles_disponibles=prenda_cand.get("talles_disponibles", []),
+                            )
+
                 # Salvaguarda: Solicitud de creación de propuesta sin tool call (o con error previo en preparar_presupuesto)
-                if es_solicitud_preparar_presupuesto and not propuesta_preparada_ejecutada:
+                if es_solicitud_preparar_presupuesto and not propuesta_preparada_ejecutada and not pregunta_talle_en_curso:
                     if intento < 2 and "preparar_presupuesto" in herramientas_permitidas:
                         if error_preparar_presupuesto:
                             contenido_reintento = (
@@ -880,7 +994,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         respuesta_texto,
                         propuesta_guardada=propuesta_realmente_guardada,
                         error_preparar=error_preparar_presupuesto,
-                        es_solicitud_presupuesto=es_solicitud_preparar_presupuesto,
+                        es_solicitud_presupuesto=(es_solicitud_preparar_presupuesto and not pregunta_talle_en_curso),
                         estado_pendiente=estado_pendiente_actual,
                     )
 
@@ -940,6 +1054,10 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                     correo_verificado=correo_verificado,
                 )
 
+                if nombre_herramienta == "consultar_catalogo":
+                    if resultado.get("encontrado") and resultado.get("productos"):
+                        productos_catalogo_turno = resultado["productos"]
+
                 if nombre_herramienta == "consultar_presupuestos_anteriores":
                     historial_consultado = True
 
@@ -948,6 +1066,9 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                         propuesta_preparada_ejecutada = True
                     elif "error" in resultado:
                         error_preparar_presupuesto = resultado["error"]
+                        err_low = str(error_preparar_presupuesto).lower()
+                        if "indicá qué talle necesitás" in err_low or "talles disponibles" in err_low:
+                            error_falta_talle = True
 
                 if nombre_herramienta == "guardar_datos_cliente":
                     if resultado.get("guardado"):
@@ -976,6 +1097,7 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         Recibe el mensaje del cliente, orquesta la interacción y devuelve la respuesta final.
         """
         mensaje_limpio = str(mensaje or "").strip()
+        self._ultimo_mensaje_usuario = mensaje_limpio
         if not mensaje_limpio:
             raise ValidationError("El mensaje no puede estar vacío.")
 
@@ -990,8 +1112,22 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
         correo_verificado, ctx_verificacion = self.recuperar_contexto_verificacion()
         tiene_propuesta, ctx_propuesta, items_pendientes = self.recuperar_contexto_propuesta_activa()
 
+        # 2a. Resolver respuestas a una solicitud de talle pendiente (ej: "Una M y otra L", "L")
+        from .services import (
+            resolver_respuesta_a_solicitud_pendiente,
+            resolver_consulta_catalogo_directa,
+            obtener_solicitud_pendiente_talle,
+        )
+        res_solicitud_pend = resolver_respuesta_a_solicitud_pendiente(self.conversacion.id, mensaje_limpio)
+        if res_solicitud_pend is not None:
+            Mensaje.objects.create(
+                conversacion=self.conversacion,
+                tipo="agente",
+                contenido=res_solicitud_pend["mensaje"],
+            )
+            return res_solicitud_pend["mensaje"]
+
         # 2b. Atajo conservador: consultas directas de catálogo resueltas por Django sin Groq
-        from .services import resolver_consulta_catalogo_directa
         respuesta_directa_catalogo = resolver_consulta_catalogo_directa(mensaje_limpio, conversacion_id=self.conversacion.id)
         if respuesta_directa_catalogo is not None:
             Mensaje.objects.create(
@@ -1002,10 +1138,12 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             return respuesta_directa_catalogo
 
         # 3. Selección dinámica de Agent Skills pertinentes
+        tiene_solicitud_pendiente = bool(obtener_solicitud_pendiente_talle(self.conversacion.id))
         skills_activos = self.selector.seleccionar_skills(
             mensaje=mensaje_limpio,
             tiene_propuesta_activa=tiene_propuesta,
             correo_verificado=correo_verificado,
+            tiene_solicitud_pendiente=tiene_solicitud_pendiente,
         )
 
         # 4. Obtener esquemas de herramientas autorizadas por los skills activos

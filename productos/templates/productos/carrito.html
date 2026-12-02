@@ -45,6 +45,16 @@
 
                     <h3>{{ item.prenda.nombre }}</h3>
 
+                    {% if item.talle %}
+                    <p class="carrito-talle" style="margin: 4px 0 10px; font-size: 14px; color: #333;">
+                        Talle: <strong>{{ item.talle }}</strong>
+                    </p>
+                    {% elif item.es_legado %}
+                    <p class="carrito-talle aviso-legado" style="margin: 4px 0 10px; font-size: 13px; color: #888;">
+                        Talle: <em>Sin especificar (artículo previo)</em>
+                    </p>
+                    {% endif %}
+
                     <p class="carrito-precio-unitario">
                         Precio unitario
                         <strong>${{ item.prenda.precio }}</strong>
@@ -59,16 +69,16 @@
 
                 <div class="item-carrito-acciones">
 
-                    <form method="post" action="{% url 'actualizar_cantidad' item.prenda.id %}">
+                    <form method="post" action="{% url 'actualizar_cantidad' item.id %}">
                         {% csrf_token %}
 
-                        <label for="cantidad-{{ item.prenda.id }}">
+                        <label for="cantidad-{{ item.id }}">
                             Cantidad
                         </label>
 
                         <div class="control-cantidad">
-                            <input type="number" id="cantidad-{{ item.prenda.id }}" name="cantidad"
-                                value="{{ item.cantidad }}" min="1" max="{{ item.prenda.stock }}" required>
+                            <input type="number" id="cantidad-{{ item.id }}" name="cantidad"
+                                value="{{ item.cantidad }}" min="1" max="{{ item.stock }}" required>
 
                             <button class="boton" type="submit">
                                 Actualizar
@@ -76,7 +86,7 @@
                         </div>
                     </form>
 
-                    <form method="post" action="{% url 'eliminar_del_carrito' item.prenda.id %}" class="form-eliminar">
+                    <form method="post" action="{% url 'eliminar_del_carrito' item.id %}" class="form-eliminar">
                         {% csrf_token %}
 
                         <button class="boton boton-secundario" type="submit">

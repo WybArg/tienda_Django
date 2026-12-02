@@ -139,6 +139,8 @@ class DetallePresupuestoInline(admin.TabularInline):
     extra = 1
     fields = (
         "prenda",
+        "variante",
+        "talle",
         "cantidad",
         "nombre_prenda",
         "precio_unitario",
@@ -211,18 +213,22 @@ class DetallePresupuestoAdmin(admin.ModelAdmin):
     list_display = (
         "presupuesto",
         "nombre_prenda",
+        "talle",
         "cantidad",
         "precio_unitario",
     )
 
     search_fields = (
         "nombre_prenda",
+        "talle",
         "presupuesto__nombre_cliente",
     )
 
     readonly_fields = (
         "presupuesto",
         "prenda",
+        "variante",
+        "talle",
         "nombre_prenda",
         "cantidad",
         "precio_unitario",

@@ -280,6 +280,23 @@ class DetallePresupuesto(models.Model):
         verbose_name="Producto",
     )
 
+    variante = models.ForeignKey(
+        "productos.VariantePrenda",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="detalles_presupuesto",
+        verbose_name="Variante de talle",
+    )
+
+    talle = models.CharField(
+        "Talle",
+        max_length=20,
+        blank=True,
+        default="",
+        help_text="Snapshot inmutable del talle al momento de la cotización.",
+    )
+
     nombre_prenda = models.CharField(
         "Nombre del producto",
         max_length=150,
@@ -299,6 +316,8 @@ class DetallePresupuesto(models.Model):
         if not self.pk:
             self.nombre_prenda = self.prenda.nombre
             self.precio_unitario = self.prenda.precio
+            if self.variante and not self.talle:
+                self.talle = self.variante.talle
 
         super().save(*args, **kwargs)
 
@@ -307,7 +326,8 @@ class DetallePresupuesto(models.Model):
         return self.precio_unitario * self.cantidad
 
     def __str__(self):
-        return f"{self.nombre_prenda} x {self.cantidad}"
+        talle_str = f" (Talle {self.talle})" if self.talle else ""
+        return f"{self.nombre_prenda}{talle_str} x {self.cantidad}"
 
     class Meta:
         verbose_name = "Detalle del presupuesto"

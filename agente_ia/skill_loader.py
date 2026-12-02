@@ -33,14 +33,22 @@ HERRAMIENTAS_ESQUEMAS: Dict[str, Dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "consultar_catalogo",
-            "description": "Busca prendas reales disponibles en la tienda.",
+            "description": "Busca prendas reales disponibles en la tienda, incluyendo sus talles, colores y stock por variante.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "termino": {
                         "type": "string",
-                        "description": "Nombre o categoría de la prenda.",
-                    }
+                        "description": "Nombre o categoría de la prenda (ej: 'campera', 'remera aeris').",
+                    },
+                    "talle": {
+                        "type": "string",
+                        "description": "Talle específico consultado (ej: 'S', 'M', 'L', 'XL'). Opcional.",
+                    },
+                    "color": {
+                        "type": "string",
+                        "description": "Color específico consultado (ej: 'Azul', 'Negro'). Opcional.",
+                    },
                 },
                 "required": ["termino"],
                 "additionalProperties": False,
@@ -54,7 +62,7 @@ HERRAMIENTAS_ESQUEMAS: Dict[str, Dict[str, Any]] = {
             "description": (
                 "Prepara una propuesta de presupuesto pendiente cuando el cliente "
                 "solicita un presupuesto. Primero consulta el catálogo y utiliza "
-                "los identificadores reales de las prendas."
+                "los identificadores reales de las prendas y sus talles o variantes."
             ),
             "parameters": {
                 "type": "object",
@@ -64,8 +72,11 @@ HERRAMIENTAS_ESQUEMAS: Dict[str, Dict[str, Any]] = {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "prenda_id": {"type": "integer"},
-                                "cantidad": {"type": "integer"},
+                                "prenda_id": {"type": "integer", "description": "ID numérico de la prenda."},
+                                "cantidad": {"type": "integer", "description": "Cantidad de unidades."},
+                                "talle": {"type": "string", "description": "Talle elegido (ej: S, M, L, XL)."},
+                                "color": {"type": "string", "description": "Color de la variante si aplica."},
+                                "variante_id": {"type": "integer", "description": "ID de la variante específica si se conoce."},
                             },
                             "required": ["prenda_id", "cantidad"],
                             "additionalProperties": False,
@@ -84,10 +95,8 @@ HERRAMIENTAS_ESQUEMAS: Dict[str, Dict[str, Any]] = {
             "name": "modificar_presupuesto",
             "description": (
                 "Modifica una propuesta de presupuesto que ya está pendiente. "
-                "Se utiliza cuando el cliente quiere cambiar cantidades, agregar o "
-                "quitar productos. Si el cliente solo cambia cantidades de prendas ya "
-                "presentes en la propuesta, utiliza directamente sus prenda_id y las "
-                "nuevas cantidades. Si desea agregar una prenda nueva, consultá antes el catálogo."
+                "Permite cambiar cantidades, cambiar talle (nuevo_talle), agregar o "
+                "quitar variantes o productos sin afectar al resto."
             ),
             "parameters": {
                 "type": "object",
@@ -97,10 +106,14 @@ HERRAMIENTAS_ESQUEMAS: Dict[str, Dict[str, Any]] = {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "prenda_id": {"type": "integer"},
-                                "cantidad": {"type": "integer"},
+                                "prenda_id": {"type": "integer", "description": "ID numérico de la prenda."},
+                                "cantidad": {"type": "integer", "description": "Nueva cantidad o 0 para quitar."},
+                                "talle": {"type": "string", "description": "Talle actual del item a modificar."},
+                                "nuevo_talle": {"type": "string", "description": "Nuevo talle al que se desea cambiar."},
+                                "variante_id": {"type": "integer", "description": "ID de la variante."},
+                                "accion": {"type": "string", "description": "Acción ('quitar' para eliminar)."},
                             },
-                            "required": ["prenda_id", "cantidad"],
+                            "required": ["prenda_id"],
                             "additionalProperties": False,
                         },
                     },
@@ -390,6 +403,7 @@ class SkillSelector:
         tiene_propuesta_activa: bool = False,
         correo_verificado: bool = False,
         presupuesto_original_id: Optional[int] = None,
+        tiene_solicitud_pendiente: bool = False,
     ) -> List[Skill]:
         """
         Determina qué skills deben activarse para la interacción actual.
@@ -464,24 +478,35 @@ class SkillSelector:
 
         # 1. Detección de modificación de propuesta o presupuesto anterior
         palabras_modificacion = (
-            "modificar", "modificacion", "modificación", "cambiar", "cambio",
-            "cambios", "editar", "edicion", "edición", "actualizar", "actualizacion",
-            "actualización", "corregir", "correccion", "corrección", "rehacer",
-            "retomar", "recuperar", "ajustar", "ajuste", "ajustes", "reemplazar",
-            "sustituir", "poner", "dejar", "quitar", "eliminar", "sacar", "agregar", "pasar",
+            "modificar", "modificá", "modificame", "modifica", "modificacion", "modificación",
+            "cambiar", "cambiá", "cambiame", "cambia", "cambio", "cambios",
+            "editar", "editá", "editame", "edicion", "edición",
+            "actualizar", "actualizá", "actualizacion", "actualización",
+            "corregir", "corregí", "correccion", "corrección", "rehacer",
+            "retomar", "recuperar", "ajustar", "ajustá", "ajuste", "ajustes",
+            "reemplazar", "reemplazá", "sustituir",
+            "poner", "poné", "pone", "dejar", "dejá", "dejame", "deja",
+            "quitar", "quitá", "quitame", "quita",
+            "eliminar", "eliminá", "eliminame", "elimina",
+            "sacar", "sacá", "sacame", "saca",
+            "agregar", "agregá", "agregame", "agrega",
+            "sumar", "sumá", "sumame", "suma",
+            "aumentar", "aumentá", "aumentame", "aumenta",
+            "subir", "subí", "subime", "reducir", "reducí", "reducime",
+            "pasar", "pasá", "pasame",
         )
         patron_cambio_cantidad = bool(
             re.search(r"\bde\s+\d+\s+a\s+\d+\b", msg_norm)
-            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta)\b.*\b(?:cantidad|unidades?|\d+|camperas|remeras|pantalones|buzos)\b", msg_norm)
-            or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja)\s+\d+\b", msg_norm)
+            or re.search(r"\b(?:cambiar|cambiá|cambia|pasar|pasá|pasa|modificar|modificá|modifica|ajustar|ajustá|ajusta|aumentar|aumentá|subir|subí|reducir|reducí)\b.*\b(?:cantidad|unidades?|talle|color|\d+|camperas|remeras|pantalones|buzos)\b", msg_norm)
+            or re.search(r"\b(?:poner|poné|pone|dejar|dejá|deja|aumentar|aumentá|subir|subí)\s+(?:a\s+)?(?:\d+|un|una|uno|dos|tres|cuatro|cinco)\b", msg_norm)
         )
         patron_modificacion_explicita = bool(
             re.search(
-                r"\b(?:modificar|modificame|modificá|modifica|cambiar|cambiame|cambiá|cambia|editar|editame|actualizar|corregir|ajustar)\b.*?\b(?:propuesta|presupuesto|pedido|cotizaci[oó]n|cantidad|producto|prenda)\b|"
-                r"\b(?:sacar|sacame|sacá|saca|quitar|quitame|quitá|quita|eliminar|eliminá|elimina|borrar)\b.*?\b(?:producto|prenda|remera|campera|pantal[oó]n|buzo|camiseta|unidad|unidades|\d+|uno|un|una)\b|"
-                r"\b(?:dej[aá]|dejar|pon[eé]|poner)\b.*?\b(?:solamente|solo|unidad|unidades|\d+)\b|"
-                r"\b(?:agreg[aá]|agregar|sum[aá]|sumar)\b.*?\b(?:producto|prenda|remera|campera|pantal[oó]n|buzo|camiseta|otro|otra|m[aá]s|\d+)\b|"
-                r"\bcambi[aá](?:r)?\s+(?:la\s+)?cantidad\b|"
+                r"\b(?:modificar|modificame|modificá|modifica|cambiar|cambiame|cambiá|cambia|editar|editame|actualizar|corregir|ajustar)\b.*?\b(?:propuesta|presupuesto|pedido|cotizaci[oó]n|cantidad|producto|prenda|talle|color)\b|"
+                r"\b(?:sacar|sacame|sacá|saca|quitar|quitame|quitá|quita|eliminar|eliminá|elimina|borrar)\b.*?\b(?:producto|prenda|remera|campera|pantal[oó]n|buzo|camiseta|talle|unidad|unidades|\d+|uno|un|una)\b|"
+                r"\b(?:dej[aá]|dejar|pon[eé]|poner)\b.*?\b(?:solamente|solo|unidad|unidades|\d+|talle)\b|"
+                r"\b(?:agreg[aá]|agregar|sum[aá]|sumar)\b.*?\b(?:producto|prenda|remera|campera|pantal[oó]n|buzo|camiseta|otro|otra|m[aá]s|\d+|uno|una|talle)\b|"
+                r"\bcambi[aá](?:r)?\s+(?:la\s+)?(?:cantidad|el\s+talle|el\s+color)\b|"
                 r"\b(?:puedo|podr[ií]a|quisiera|quiero)\s+modificar\b",
                 msg_norm,
             )
@@ -601,13 +626,17 @@ class SkillSelector:
             "@" in msg_norm or "me llamo" in msg_norm or "mi nombre" in msg_norm or "mi correo" in msg_norm
         )
 
-        if es_gestion_presupuesto or es_datos_cliente:
+        if es_gestion_presupuesto or es_datos_cliente or tiene_solicitud_pendiente:
             s_gest = self.registry.obtener_skill("gestion-presupuestos")
             if s_gest:
                 skills_seleccionados[s_gest.name] = s_gest
             s_cat = self.registry.obtener_skill("catalogo-productos")
             if s_cat:
                 skills_seleccionados[s_cat.name] = s_cat
+            if tiene_propuesta_activa and tiene_solicitud_pendiente:
+                s_mod = self.registry.obtener_skill("modificacion-presupuestos")
+                if s_mod:
+                    skills_seleccionados[s_mod.name] = s_mod
 
         # 4. Detección de consulta de catálogo / prendas / precios
         palabras_catalogo = (

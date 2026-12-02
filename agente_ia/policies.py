@@ -10,10 +10,17 @@ from typing import Dict, Any, List, Optional
 
 POLITICA_PRECIOS_Y_CATALOGO = """
 POLÍTICA 1: PRECIOS Y CATÁLOGO
-- Los precios, disponibilidades y datos de productos deben provenir EXCLUSIVAMENTE de la base de datos de Django (mediante consultar_catalogo).
+- Los precios, disponibilidades, talles y variantes de productos deben provenir EXCLUSIVAMENTE de la base de datos de Django (mediante consultar_catalogo).
 - PROHIBIDO TERMINANTEMENTE inventar precios, costos, productos inexistentes o variaciones de catálogo.
 - No ofrecer ni inventar descuentos, rebajas ni promociones ficticias.
-- Talles y colores: el catálogo actual no gestiona talles ni colores; si el cliente consulta por ellos, aclarar con cortesía que dicha información no está registrada.
+- Talles y variantes: las prendas gestionan talles y variantes reales mediante el catálogo (VariantePrenda).
+- El agente debe consultar variantes, talles disponibles y stock real antes de responder o preparar propuestas.
+- PROHIBIDO TERMINANTEMENTE inventar talles inexistentes, inventar colores o afirmar que hay stock en un talle o variante agotada.
+- Si el producto tiene talle «Único», no obligar al cliente a elegir talle.
+- Si el producto tiene múltiples talles disponibles y el cliente no especificó cuál desea, preguntar amablemente qué talle necesita antes de cerrar la propuesta.
+- PROHIBIDO elegir automáticamente un talle por cuenta propia cuando existen múltiples opciones.
+- PROHIBIDO modificar una variante sin identificarla claramente; si hay ambigüedad, pedir aclaración.
+- PROHIBIDO confundir consultas informativas de catálogo con órdenes de modificación de propuesta.
 """
 
 POLITICA_STOCK_Y_RESERVAS = """

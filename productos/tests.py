@@ -1522,3 +1522,1052 @@ class SincronizacionCompraExitosaTests(TestCase):
         self.assertEqual(self.pedido.estado_pago, "pendiente")
         self.assertEqual(self.pedido.pago_id, "")
 
+
+class VariantePrendaFase1Test(TestCase):
+    """
+    Pruebas automatizadas de la Fase 1:
+    - Creación y relación de variantes de prendas.
+    - Restricción de unicidad (prenda, talle, color).
+    - Sincronización automática de stock total de la prenda.
+    - Compatibilidad hacia atrás con DetallePedido y DetallePresupuesto históricos.
+    - Métodos e inlines de Django Admin.
+    """
+
+    def setUp(self):
+        self.prenda = Prenda.objects.create(
+            nombre="Remera Ansilta Aeris",
+            descripcion="Remera técnica de secado rápido.",
+            categoria=Prenda.Categoria.REMERAS,
+            precio=Decimal("15000.00"),
+            stock=0,
+            disponible=True,
+        )
+
+    def test_01_creacion_variantes_y_relacion(self):
+        """Verifica la creación de variantes y la relación inversa con Prenda."""
+        from .models import VariantePrenda
+
+        var_s = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="S",
+            stock=4,
+            disponible=True,
+            sku="AERIS-S",
+        )
+        var_m = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="M",
+            stock=6,
+            disponible=True,
+            sku="AERIS-M",
+        )
+
+        self.assertEqual(self.prenda.variantes.count(), 2)
+        self.assertIn("Talle S", str(var_s))
+        self.assertIn("Talle M", str(var_m))
+
+    def test_02_unicidad_prenda_talle_color(self):
+        """Verifica que no se permitan variantes duplicadas con el mismo talle y color para la misma prenda."""
+        from django.db import IntegrityError
+        from .models import VariantePrenda
+
+        VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="L",
+            color="",
+            stock=5,
+        )
+
+        with self.assertRaises(IntegrityError):
+            VariantePrenda.objects.create(
+                prenda=self.prenda,
+                talle="L",
+                color="",
+                stock=2,
+            )
+
+    def test_03_sincronizacion_stock_al_crear_y_modificar_variantes(self):
+        """Verifica que Prenda.stock se sincronice automáticamente al crear o actualizar variantes."""
+        from .models import VariantePrenda
+
+        var_s = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="S",
+            stock=3,
+            disponible=True,
+        )
+        self.prenda.refresh_from_db()
+        self.assertEqual(self.prenda.stock, 3)
+
+        var_m = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="M",
+            stock=7,
+            disponible=True,
+        )
+        self.prenda.refresh_from_db()
+        self.assertEqual(self.prenda.stock, 10)
+
+        # Modificar stock de una variante
+        var_s.stock = 5
+        var_s.save()
+        self.prenda.refresh_from_db()
+        self.assertEqual(self.prenda.stock, 12)
+
+        # Variante no disponible no suma al stock activo de la prenda
+        VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="XL",
+            stock=8,
+            disponible=False,
+        )
+        self.prenda.refresh_from_db()
+        self.assertEqual(self.prenda.stock, 12)
+
+    def test_04_sincronizacion_stock_al_eliminar_variante(self):
+        """Verifica que Prenda.stock se actualice automáticamente al eliminar una variante."""
+        from .models import VariantePrenda
+
+        var_s = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="S",
+            stock=4,
+            disponible=True,
+        )
+        var_m = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="M",
+            stock=6,
+            disponible=True,
+        )
+        self.prenda.refresh_from_db()
+        self.assertEqual(self.prenda.stock, 10)
+
+        var_s.delete()
+        self.prenda.refresh_from_db()
+        self.assertEqual(self.prenda.stock, 6)
+
+    def test_05_compatibilidad_historica_detalle_pedido(self):
+        """Verifica que DetallePedido admita registros sin talle ni variante (pedidos históricos)."""
+        pedido = Pedido.objects.create(
+            nombre_cliente="Cliente Histórico",
+            email_cliente="historico@example.com",
+            direccion="Calle Falsa 123",
+            total=Decimal("15000.00"),
+            estado="pendiente",
+        )
+
+        detalle_antiguo = DetallePedido.objects.create(
+            pedido=pedido,
+            prenda=self.prenda,
+            nombre_prenda=self.prenda.nombre,
+            precio_unitario=self.prenda.precio,
+            cantidad=1,
+            subtotal=self.prenda.precio,
+        )
+
+        self.assertIsNone(detalle_antiguo.variante)
+        self.assertEqual(detalle_antiguo.talle, "")
+        self.assertEqual(str(detalle_antiguo), f"{self.prenda.nombre} x 1")
+
+        # Registro nuevo con variante
+        from .models import VariantePrenda
+        var_l = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="L",
+            stock=5,
+            disponible=True,
+        )
+        detalle_nuevo = DetallePedido.objects.create(
+            pedido=pedido,
+            prenda=self.prenda,
+            variante=var_l,
+            talle=var_l.talle,
+            nombre_prenda=self.prenda.nombre,
+            precio_unitario=self.prenda.precio,
+            cantidad=2,
+            subtotal=self.prenda.precio * 2,
+        )
+        self.assertEqual(detalle_nuevo.variante, var_l)
+        self.assertEqual(detalle_nuevo.talle, "L")
+        self.assertIn("Talle L", str(detalle_nuevo))
+
+    def test_06_compatibilidad_historica_detalle_presupuesto(self):
+        """Verifica que DetallePresupuesto funcione para presupuestos anteriores sin talle y nuevos con talle."""
+        from agente_ia.models import Presupuesto, DetallePresupuesto
+
+        presupuesto = Presupuesto.objects.create(
+            nombre_cliente="Cliente Presupuesto",
+            email_cliente="presupuesto@example.com",
+            observaciones="Prueba de compatibilidad",
+        )
+
+        # Detalle sin talle (histórico)
+        det_hist = DetallePresupuesto.objects.create(
+            presupuesto=presupuesto,
+            prenda=self.prenda,
+            cantidad=1,
+        )
+        self.assertIsNone(det_hist.variante)
+        self.assertEqual(det_hist.talle, "")
+        self.assertEqual(str(det_hist), f"{self.prenda.nombre} x 1")
+
+        # Detalle con variante (nuevo)
+        from .models import VariantePrenda
+        var_m = VariantePrenda.objects.create(
+            prenda=self.prenda,
+            talle="M",
+            stock=3,
+            disponible=True,
+        )
+        det_nuevo = DetallePresupuesto.objects.create(
+            presupuesto=presupuesto,
+            prenda=self.prenda,
+            variante=var_m,
+            cantidad=2,
+        )
+        self.assertEqual(det_nuevo.variante, var_m)
+        self.assertEqual(det_nuevo.talle, "M")
+        self.assertIn("Talle M", str(det_nuevo))
+
+    def test_07_admin_resumen_talles_y_configuracion(self):
+        """Verifica el resumen de talles y la configuración de PrendaAdmin."""
+        from .admin import PrendaAdmin, VariantePrendaInline
+        from .models import VariantePrenda
+
+        admin_instance = PrendaAdmin(Prenda, admin.site)
+        self.assertIn(VariantePrendaInline, admin_instance.inlines)
+        self.assertIn("stock", admin_instance.readonly_fields)
+
+        # Sin variantes
+        self.assertEqual(admin_instance.resumen_talles(self.prenda), "Sin variantes activas")
+
+        # Con variantes
+        VariantePrenda.objects.create(prenda=self.prenda, talle="S", stock=3, disponible=True)
+        VariantePrenda.objects.create(prenda=self.prenda, talle="M", stock=5, disponible=True)
+
+        resumen = admin_instance.resumen_talles(self.prenda)
+        self.assertIn("S (3)", resumen)
+        self.assertIn("M (5)", resumen)
+
+
+class CarritoTallesFase2Test(TestCase):
+    """
+    Pruebas automatizadas de la Fase 2:
+    - Selección y visualización de talles en el catálogo y detalle.
+    - Validación de variantes: exigencia de selección, stock y disponibilidad.
+    - Manejo de variantes independientes en el carrito de compras.
+    - Acumulación de cantidades, actualización y eliminación por variante.
+    - Cálculo de subtotales y total del carrito.
+    - Compatibilidad hacia atrás con carritos legados.
+    - Inmutabilidad del stock en base de datos durante operaciones de carrito.
+    """
+
+    def setUp(self):
+        from .models import VariantePrenda
+
+        self.prenda_aeris = Prenda.objects.create(
+            nombre="Remera Aeris Polartec",
+            descripcion="Remera técnica para trekking y trail running.",
+            categoria=Prenda.Categoria.REMERAS,
+            precio=Decimal("15000.00"),
+            stock=0,
+            disponible=True,
+        )
+        self.var_aeris_s = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="S",
+            stock=3,
+            disponible=True,
+            sku="AERIS-S",
+        )
+        self.var_aeris_m = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="M",
+            stock=5,
+            disponible=True,
+            sku="AERIS-M",
+        )
+        self.var_aeris_l = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="L",
+            stock=0,
+            disponible=True,
+            sku="AERIS-L",
+        )
+        self.var_aeris_xl = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="XL",
+            stock=4,
+            disponible=False,  # Deshabilitada
+            sku="AERIS-XL",
+        )
+
+        self.prenda_gorro = Prenda.objects.create(
+            nombre="Gorro Polar",
+            descripcion="Gorro térmico talle único.",
+            categoria=Prenda.Categoria.ACCESORIOS,
+            precio=Decimal("8000.00"),
+            stock=0,
+            disponible=True,
+        )
+        self.var_gorro_unico = VariantePrenda.objects.create(
+            prenda=self.prenda_gorro,
+            talle="Único",
+            stock=10,
+            disponible=True,
+            sku="GORRO-UNI",
+        )
+
+    def test_01_detalle_prenda_muestra_talles_disponibles_y_stock(self):
+        """Verifica que el detalle de prenda muestre las variantes activas con sus stocks."""
+        url = reverse("detalle_prenda", args=[self.prenda_aeris.id])
+        res = self.client.get(url)
+
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, "Talle S")
+        self.assertContains(res, "3 disponibles")
+        self.assertContains(res, "Talle M")
+        self.assertContains(res, "5 disponibles")
+        self.assertContains(res, "Agotado")
+        # La variante deshabilitada no debe estar en el select
+        self.assertNotContains(res, "Talle XL")
+
+    def test_02_agregar_variante_valida_al_carrito(self):
+        """Verifica que agregar una variante válida almacene su ID en la sesión y redirija."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        res = self.client.post(url, {
+            "variante_id": self.var_aeris_m.id,
+            "cantidad": 2,
+        })
+
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("ver_carrito"))
+
+        session = self.client.session
+        carrito = session.get("carrito", {})
+        self.assertIn(str(self.var_aeris_m.id), carrito)
+        self.assertEqual(carrito[str(self.var_aeris_m.id)], 2)
+
+    def test_03_coexistencia_distintos_talles_misma_prenda_en_carrito(self):
+        """Verifica que talles distintos del mismo producto convivan como líneas independientes."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+
+        # Agregar Talle S x 1
+        self.client.post(url, {"variante_id": self.var_aeris_s.id, "cantidad": 1})
+        # Agregar Talle M x 2
+        self.client.post(url, {"variante_id": self.var_aeris_m.id, "cantidad": 2})
+
+        session = self.client.session
+        carrito = session.get("carrito", {})
+        self.assertEqual(carrito.get(str(self.var_aeris_s.id)), 1)
+        self.assertEqual(carrito.get(str(self.var_aeris_m.id)), 2)
+
+        # Renderizar carrito y verificar ambas líneas
+        res = self.client.get(reverse("ver_carrito"))
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, "Talle: <strong>S</strong>")
+        self.assertContains(res, "Talle: <strong>M</strong>")
+        # 1x15000 + 2x15000 = 45000
+        self.assertEqual(res.context["total"], Decimal("45000.00"))
+        self.assertEqual(len(res.context["productos_carrito"]), 2)
+
+    def test_04_reagregar_misma_variante_acumula_cantidad_hasta_limite_stock(self):
+        """Verifica que re-agregar la misma variante acumule cantidad respetando el stock máximo."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+
+        # Agregar 3 unidades de M (stock disponible es 5)
+        self.client.post(url, {"variante_id": self.var_aeris_m.id, "cantidad": 3})
+        carrito = self.client.session.get("carrito", {})
+        self.assertEqual(carrito[str(self.var_aeris_m.id)], 3)
+
+        # Re-agregar 1 unidad -> acumula a 4
+        self.client.post(url, {"variante_id": self.var_aeris_m.id, "cantidad": 1})
+        carrito = self.client.session.get("carrito", {})
+        self.assertEqual(carrito[str(self.var_aeris_m.id)], 4)
+
+        # Intentar re-agregar 3 más (superaría el stock de 5) -> limitado a 5
+        self.client.post(url, {"variante_id": self.var_aeris_m.id, "cantidad": 3})
+        carrito = self.client.session.get("carrito", {})
+        self.assertEqual(carrito[str(self.var_aeris_m.id)], 5)
+
+        # Intentar agregar cuando ya está al máximo -> no se incrementa
+        self.client.post(url, {"variante_id": self.var_aeris_m.id, "cantidad": 1})
+        carrito = self.client.session.get("carrito", {})
+        self.assertEqual(carrito[str(self.var_aeris_m.id)], 5)
+
+    def test_05_exigir_talle_en_producto_con_multiples_variantes(self):
+        """Verifica que no se pueda agregar sin talle si la prenda tiene varias opciones."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        res = self.client.post(url, {"cantidad": 1})
+
+        # Redirige de regreso a detalle_prenda con mensaje de error
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("detalle_prenda", args=[self.prenda_aeris.id]))
+
+        carrito = self.client.session.get("carrito", {})
+        self.assertEqual(len(carrito), 0)
+
+    def test_06_impedir_agregar_variante_sin_stock(self):
+        """Verifica que no se pueda agregar una variante con stock 0."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        res = self.client.post(url, {
+            "variante_id": self.var_aeris_l.id,
+            "cantidad": 1,
+        })
+
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("detalle_prenda", args=[self.prenda_aeris.id]))
+
+        carrito = self.client.session.get("carrito", {})
+        self.assertNotIn(str(self.var_aeris_l.id), carrito)
+
+    def test_07_impedir_agregar_variante_deshabilitada(self):
+        """Verifica que no se pueda agregar una variante con disponible=False."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        res = self.client.post(url, {
+            "variante_id": self.var_aeris_xl.id,
+            "cantidad": 1,
+        })
+
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("detalle_prenda", args=[self.prenda_aeris.id]))
+
+        carrito = self.client.session.get("carrito", {})
+        self.assertNotIn(str(self.var_aeris_xl.id), carrito)
+
+    def test_08_impedir_agregar_variante_inexistente(self):
+        """Verifica que un variante_id que no pertenece a la prenda sea rechazado."""
+        url = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        res = self.client.post(url, {
+            "variante_id": 999999,
+            "cantidad": 1,
+        })
+
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("detalle_prenda", args=[self.prenda_aeris.id]))
+
+        carrito = self.client.session.get("carrito", {})
+        self.assertEqual(len(carrito), 0)
+
+    def test_09_actualizar_cantidad_respeta_stock_variante(self):
+        """Verifica que actualizar_cantidad valide contra el stock de la variante."""
+        # Agregar 2 unidades de Talle M (stock 5) a través del flujo normal
+        url_add = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        self.client.post(url_add, {"variante_id": self.var_aeris_m.id, "cantidad": 2})
+
+        # Actualizar a 4 unidades (válido)
+        url = reverse("actualizar_cantidad", args=[self.var_aeris_m.id])
+        res = self.client.post(url, {"cantidad": 4})
+        self.assertEqual(res.status_code, 302)
+
+        session = self.client.session
+        self.assertEqual(session["carrito"][str(self.var_aeris_m.id)], 4)
+
+        # Intentar actualizar a 10 unidades (excede stock de 5)
+        res_exceso = self.client.post(url, {"cantidad": 10})
+        self.assertEqual(res_exceso.status_code, 302)
+
+        session = self.client.session
+        self.assertEqual(session["carrito"][str(self.var_aeris_m.id)], 4)
+
+    def test_10_actualizar_cantidad_invalida_rechazada(self):
+        """Verifica que actualizar con cantidad <= 0 no modifique el carrito."""
+        url_add = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        self.client.post(url_add, {"variante_id": self.var_aeris_m.id, "cantidad": 2})
+
+        url = reverse("actualizar_cantidad", args=[self.var_aeris_m.id])
+        res = self.client.post(url, {"cantidad": 0})
+        self.assertEqual(res.status_code, 302)
+
+        session = self.client.session
+        self.assertEqual(session["carrito"][str(self.var_aeris_m.id)], 2)
+
+    def test_11_eliminar_variante_especifica_conserva_otro_talle(self):
+        """Verifica que eliminar una variante elimine solo esa línea y mantenga las otras."""
+        session = self.client.session
+        session["carrito"] = {
+            str(self.var_aeris_s.id): 1,
+            str(self.var_aeris_m.id): 2,
+        }
+        session.save()
+
+        url = reverse("eliminar_del_carrito", args=[self.var_aeris_s.id])
+        res = self.client.post(url)
+        self.assertEqual(res.status_code, 302)
+
+        session = self.client.session
+        carrito = session.get("carrito", {})
+        self.assertNotIn(str(self.var_aeris_s.id), carrito)
+        self.assertEqual(carrito.get(str(self.var_aeris_m.id)), 2)
+
+    def test_12_calculo_subtotales_y_total_carrito_con_variantes(self):
+        """Verifica el cálculo preciso de subtotales y total del carrito."""
+        session = self.client.session
+        session["carrito"] = {
+            str(self.var_aeris_s.id): 2,   # 2 x 15000 = 30000
+            str(self.var_gorro_unico.id): 3, # 3 x 8000 = 24000
+        }
+        session.save()
+
+        res = self.client.get(reverse("ver_carrito"))
+        self.assertEqual(res.status_code, 200)
+
+        # Contexto
+        productos = res.context["productos_carrito"]
+        self.assertEqual(len(productos), 2)
+        total = res.context["total"]
+        self.assertEqual(total, Decimal("54000.00"))
+
+    def test_13_compatibilidad_carrito_legado_sin_talle(self):
+        """Verifica que un carrito con IDs de Prenda (sesión anterior) se visualice correctamente."""
+        # Creamos una prenda sin variantes para simular un ítem legado puro
+        prenda_legada = Prenda.objects.create(
+            nombre="Bandana Antigua",
+            descripcion="Accesorio antiguo",
+            precio=Decimal("5000.00"),
+            stock=4,
+            disponible=True,
+        )
+        session = self.client.session
+        session["carrito"] = {str(prenda_legada.id): 2}
+        session.save()
+
+        res = self.client.get(reverse("ver_carrito"))
+        self.assertEqual(res.status_code, 200)
+
+        productos = res.context["productos_carrito"]
+        self.assertEqual(len(productos), 1)
+        self.assertEqual(productos[0]["prenda"], prenda_legada)
+        self.assertEqual(productos[0]["cantidad"], 2)
+        self.assertEqual(productos[0]["subtotal"], Decimal("10000.00"))
+        self.assertEqual(res.context["total"], Decimal("10000.00"))
+
+    def test_14_carrito_no_descuenta_stock_en_base_de_datos(self):
+        """Verifica que las operaciones de carrito no descuenten stock en base de datos."""
+        stock_s_inicial = self.var_aeris_s.stock
+        stock_m_inicial = self.var_aeris_m.stock
+
+        # Agregar y actualizar
+        url_add = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        self.client.post(url_add, {"variante_id": self.var_aeris_s.id, "cantidad": 2})
+
+        url_upd = reverse("actualizar_cantidad", args=[self.var_aeris_s.id])
+        self.client.post(url_upd, {"cantidad": 3})
+
+        url_del = reverse("eliminar_del_carrito", args=[self.var_aeris_s.id])
+        self.client.post(url_del)
+
+        self.var_aeris_s.refresh_from_db()
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, stock_s_inicial)
+        self.assertEqual(self.var_aeris_m.stock, stock_m_inicial)
+
+    def test_15_prenda_con_talle_unico_agrega_automaticamente(self):
+        """Verifica que una prenda con única variante 'Único' se agregue sin exigir selección manual."""
+        url = reverse("agregar_carrito", args=[self.prenda_gorro.id])
+        res = self.client.post(url, {"cantidad": 2})
+
+        self.assertEqual(res.status_code, 302)
+        session = self.client.session
+        carrito = session.get("carrito", {})
+        self.assertEqual(carrito.get(str(self.var_gorro_unico.id)), 2)
+
+
+class CheckoutPedidosTallesFase3Test(TestCase):
+    """
+    Pruebas automatizadas de la Fase 3:
+    - Checkout con una o varias variantes (múltiples prendas y talles).
+    - Dos talles distintos de la misma prenda en un mismo pedido.
+    - Snapshot inmutable del talle en DetallePedido.
+    - Descuento atómico de stock por variante y sincronización de Prenda.stock.
+    - Prevención de overselling, stock negativo y variantes inválidas/deshabilitadas.
+    - Cancelación y reposición de stock hacia la variante correcta sin duplicaciones.
+    - Cancelación de pedidos históricos sin variante.
+    - Compatibilidad con Mercado Pago (obtener_items_pedido, reintento y sincronización).
+    - Compatibilidad con carritos legados.
+    """
+
+    def setUp(self):
+        from .models import VariantePrenda
+
+        self.prenda_aeris = Prenda.objects.create(
+            nombre="Remera Aeris Polartec",
+            descripcion="Remera técnica de montaña.",
+            categoria=Prenda.Categoria.REMERAS,
+            precio=Decimal("15000.00"),
+            stock=0,
+            disponible=True,
+        )
+        self.var_aeris_s = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="S",
+            stock=3,
+            disponible=True,
+            sku="AERIS-S-3",
+        )
+        self.var_aeris_m = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="M",
+            stock=5,
+            disponible=True,
+            sku="AERIS-M-3",
+        )
+        self.var_aeris_l = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="L",
+            stock=0,
+            disponible=True,
+            sku="AERIS-L-3",
+        )
+        self.var_aeris_xl = VariantePrenda.objects.create(
+            prenda=self.prenda_aeris,
+            talle="XL",
+            stock=4,
+            disponible=False,
+            sku="AERIS-XL-3",
+        )
+
+        self.prenda_gorro = Prenda.objects.create(
+            nombre="Gorro Polar",
+            descripcion="Gorro térmico.",
+            categoria=Prenda.Categoria.ACCESORIOS,
+            precio=Decimal("8000.00"),
+            stock=0,
+            disponible=True,
+        )
+        self.var_gorro_unico = VariantePrenda.objects.create(
+            prenda=self.prenda_gorro,
+            talle="Único",
+            stock=10,
+            disponible=True,
+            sku="GORRO-UNI-3",
+        )
+
+    def _obtener_token_checkout(self):
+        """Obtiene un checkout_token válido accediendo por GET a confirmar_compra."""
+        res = self.client.get(reverse("confirmar_compra"))
+        self.assertEqual(res.status_code, 200)
+        return self.client.session.get("checkout_token")
+
+    def _datos_cliente(self, token):
+        return {
+            "nombre_cliente": "Juan Perez",
+            "email_cliente": "juan@example.com",
+            "direccion": "Av. Libertador 1000",
+            "checkout_token": token,
+        }
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_01_checkout_con_una_variante(self, mock_mp):
+        """Verifica el flujo completo de checkout con una variante: pedido, detalle y descuento de stock."""
+        mock_mp.return_value = {
+            "id": "mp_order_101",
+            "checkout_url": "https://mercadopago.com/checkout/101",
+        }
+
+        # 1. Agregar Variante M x 2 al carrito
+        url_add = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        self.client.post(url_add, {"variante_id": self.var_aeris_m.id, "cantidad": 2})
+
+        # 2. GET a confirmar_compra
+        token = self._obtener_token_checkout()
+
+        # 3. POST confirmar_compra
+        res = self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.url, "https://mercadopago.com/checkout/101")
+
+        # 4. Verificar Pedido creado
+        pedido = Pedido.objects.latest("id")
+        self.assertEqual(pedido.total, Decimal("30000.00"))
+        self.assertEqual(pedido.nombre_cliente, "Juan Perez")
+        self.assertEqual(pedido.mercadopago_order_id, "mp_order_101")
+
+        # 5. Verificar DetallePedido con talle y variante
+        detalles = list(pedido.detalles.all())
+        self.assertEqual(len(detalles), 1)
+        det = detalles[0]
+        self.assertEqual(det.prenda, self.prenda_aeris)
+        self.assertEqual(det.variante, self.var_aeris_m)
+        self.assertEqual(det.talle, "M")
+        self.assertEqual(det.cantidad, 2)
+        self.assertEqual(det.precio_unitario, Decimal("15000.00"))
+        self.assertEqual(det.subtotal, Decimal("30000.00"))
+
+        # 6. Verificar descuento de stock específico
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 3)  # 5 - 2 = 3
+
+        # Los demás talles no se modifican
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 3)
+
+        # Prenda.stock consolidado sincronizado
+        self.prenda_aeris.refresh_from_db()
+        self.assertEqual(self.prenda_aeris.stock, 6)  # S:3 + M:3 = 6
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_02_dos_talles_misma_prenda_en_pedido(self, mock_mp):
+        """Verifica que dos talles distintos del mismo producto convivan y descuenten sus stocks respectivos."""
+        mock_mp.return_value = {
+            "id": "mp_order_102",
+            "checkout_url": "https://mercadopago.com/checkout/102",
+        }
+
+        url_add = reverse("agregar_carrito", args=[self.prenda_aeris.id])
+        # Agregar Talle S x 1
+        self.client.post(url_add, {"variante_id": self.var_aeris_s.id, "cantidad": 1})
+        # Agregar Talle M x 2
+        self.client.post(url_add, {"variante_id": self.var_aeris_m.id, "cantidad": 2})
+
+        token = self._obtener_token_checkout()
+        res = self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+        self.assertEqual(res.status_code, 302)
+
+        pedido = Pedido.objects.latest("id")
+        self.assertEqual(pedido.total, Decimal("45000.00"))
+
+        detalles = list(pedido.detalles.all().order_by("id"))
+        self.assertEqual(len(detalles), 2)
+
+        det_s = detalles[0]
+        self.assertEqual(det_s.variante, self.var_aeris_s)
+        self.assertEqual(det_s.talle, "S")
+        self.assertEqual(det_s.cantidad, 1)
+
+        det_m = detalles[1]
+        self.assertEqual(det_m.variante, self.var_aeris_m)
+        self.assertEqual(det_m.talle, "M")
+        self.assertEqual(det_m.cantidad, 2)
+
+        # Descuentos individuales
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 2)  # 3 - 1 = 2
+
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 3)  # 5 - 2 = 3
+
+        # Sincronización general de la prenda
+        self.prenda_aeris.refresh_from_db()
+        self.assertEqual(self.prenda_aeris.stock, 5)  # 2 + 3 = 5
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_03_checkout_con_multiples_prendas_y_variantes(self, mock_mp):
+        """Verifica checkout con prendas distintas y variantes variadas."""
+        mock_mp.return_value = {
+            "id": "mp_order_103",
+            "checkout_url": "https://mercadopago.com/checkout/103",
+        }
+
+        # Aeris M x 1 ($15000)
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_m.id, "cantidad": 1},
+        )
+        # Gorro Único x 3 ($24000)
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_gorro.id]),
+            {"variante_id": self.var_gorro_unico.id, "cantidad": 3},
+        )
+
+        token = self._obtener_token_checkout()
+        res = self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+        self.assertEqual(res.status_code, 302)
+
+        pedido = Pedido.objects.latest("id")
+        self.assertEqual(pedido.total, Decimal("39000.00"))
+
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 4)
+
+        self.var_gorro_unico.refresh_from_db()
+        self.assertEqual(self.var_gorro_unico.stock, 7)
+
+    def test_04_rechazo_por_stock_insuficiente_no_descuenta_nada(self):
+        """Verifica que si la cantidad pedida supera el stock disponible, se aborte sin descontar nada."""
+        # Colocar en el carrito más de lo disponible (6 unidades cuando hay 5)
+        session = self.client.session
+        session["carrito"] = {str(self.var_aeris_m.id): 6}
+        session["carrito_items_variante"] = {str(self.var_aeris_m.id): True}
+        session["checkout_token"] = "token-test-insuficiente"
+        session.save()
+
+        pedidos_antes = Pedido.objects.count()
+
+        res = self.client.post(
+            reverse("confirmar_compra"),
+            self._datos_cliente("token-test-insuficiente"),
+        )
+
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("ver_carrito"))
+
+        # No se creó pedido
+        self.assertEqual(Pedido.objects.count(), pedidos_antes)
+
+        # El stock quedó exactamente igual
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 5)
+
+    def test_05_rechazo_variante_deshabilitada_o_agotada(self):
+        """Verifica que no se procese compra si una variante en carrito está deshabilitada o agotada."""
+        session = self.client.session
+        session["carrito"] = {str(self.var_aeris_l.id): 1}  # Stock 0
+        session["carrito_items_variante"] = {str(self.var_aeris_l.id): True}
+        session["checkout_token"] = "token-test-agotado"
+        session.save()
+
+        res = self.client.post(
+            reverse("confirmar_compra"),
+            self._datos_cliente("token-test-agotado"),
+        )
+        self.assertEqual(res.status_code, 302)
+        self.assertRedirects(res, reverse("ver_carrito"))
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_06_prevencion_stock_negativo_y_compras_consecutivas(self, mock_mp):
+        """Verifica que dos intentos de compra del último ítem no generen stock negativo."""
+        mock_mp.return_value = {"id": "mp_1", "checkout_url": "https://mp.com/1"}
+
+        # Dejar var_s con stock 1
+        self.var_aeris_s.stock = 1
+        self.var_aeris_s.save()
+
+        # Primer comprador compra 1
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_s.id, "cantidad": 1},
+        )
+        token1 = self._obtener_token_checkout()
+        res1 = self.client.post(reverse("confirmar_compra"), self._datos_cliente(token1))
+        self.assertEqual(res1.status_code, 302)
+
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 0)
+
+        # Segundo intento (mismo carrito u otro cliente con 1 unidad)
+        session = self.client.session
+        session["carrito"] = {str(self.var_aeris_s.id): 1}
+        session["carrito_items_variante"] = {str(self.var_aeris_s.id): True}
+        session["checkout_token"] = "token-2"
+        session.save()
+
+        res2 = self.client.post(reverse("confirmar_compra"), self._datos_cliente("token-2"))
+        self.assertEqual(res2.status_code, 302)
+        self.assertRedirects(res2, reverse("ver_carrito"))
+
+        # El stock nunca pasa a ser negativo
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 0)
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_07_cancelacion_repone_stock_en_variante_correcta(self, mock_mp):
+        """Verifica que cancelar un pedido devuelva el stock a la variante correspondiente."""
+        from .views import cancelar_pedido_y_restaurar_stock
+
+        mock_mp.return_value = {"id": "mp_cancel", "checkout_url": "https://mp.com"}
+
+        # Comprar Talle S x 1 y Talle M x 2
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_s.id, "cantidad": 1},
+        )
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_m.id, "cantidad": 2},
+        )
+        token = self._obtener_token_checkout()
+        self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+
+        pedido = Pedido.objects.latest("id")
+        self.assertEqual(self.var_aeris_s.stock - 1, 2)
+
+        # Cancelar pedido
+        cancelar_pedido_y_restaurar_stock(pedido.id)
+
+        pedido.refresh_from_db()
+        self.assertEqual(pedido.estado, "cancelado")
+        self.assertEqual(pedido.estado_pago, "rechazado")
+
+        # Reposición verificada en cada variante
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 3)
+
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 5)
+
+        # Prenda.stock restaurado
+        self.prenda_aeris.refresh_from_db()
+        self.assertEqual(self.prenda_aeris.stock, 8)
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_08_cancelacion_no_repone_duplicado(self, mock_mp):
+        """Verifica que ejecutar la cancelación más de una vez no duplique el stock."""
+        from .views import cancelar_pedido_y_restaurar_stock
+
+        mock_mp.return_value = {"id": "mp_canc_dup", "checkout_url": "https://mp.com"}
+
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_s.id, "cantidad": 1},
+        )
+        token = self._obtener_token_checkout()
+        self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+
+        pedido = Pedido.objects.latest("id")
+
+        # Primera cancelación
+        cancelar_pedido_y_restaurar_stock(pedido.id)
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 3)
+
+        # Segunda llamada a cancelación no debe sumar stock nuevamente
+        cancelar_pedido_y_restaurar_stock(pedido.id)
+        self.var_aeris_s.refresh_from_db()
+        self.assertEqual(self.var_aeris_s.stock, 3)
+
+    def test_09_cancelacion_pedido_historico_sin_variante(self):
+        """Verifica que pedidos antiguos sin variante se cancelen y repongan a la prenda sin error."""
+        from .views import cancelar_pedido_y_restaurar_stock
+
+        prenda_antigua = Prenda.objects.create(
+            nombre="Remera Histórica",
+            precio=Decimal("10000.00"),
+            stock=5,
+            disponible=True,
+        )
+
+        pedido = Pedido.objects.create(
+            nombre_cliente="Cliente Antiguo",
+            email_cliente="antiguo@example.com",
+            direccion="Calle Vieja 123",
+            total=Decimal("20000.00"),
+            estado="pendiente",
+            estado_pago="pendiente",
+        )
+
+        DetallePedido.objects.create(
+            pedido=pedido,
+            prenda=prenda_antigua,
+            variante=None,
+            talle="",
+            nombre_prenda=prenda_antigua.nombre,
+            precio_unitario=prenda_antigua.precio,
+            cantidad=2,
+            subtotal=Decimal("20000.00"),
+        )
+
+        cancelar_pedido_y_restaurar_stock(pedido.id)
+
+        pedido.refresh_from_db()
+        self.assertEqual(pedido.estado, "cancelado")
+        prenda_antigua.refresh_from_db()
+        self.assertEqual(prenda_antigua.stock, 7)  # 5 + 2 = 7
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_10_cancelacion_desde_django_admin(self, mock_mp):
+        """Verifica que al marcar cancelado desde Django Admin se reponga el stock a la variante."""
+        from .admin import PedidoAdmin
+
+        mock_mp.return_value = {"id": "mp_admin", "checkout_url": "https://mp.com"}
+
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_m.id, "cantidad": 2},
+        )
+        token = self._obtener_token_checkout()
+        self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+
+        pedido = Pedido.objects.latest("id")
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 3)
+
+        # Simular edición en Django Admin pasando a cancelado
+        admin_instance = PedidoAdmin(Pedido, admin.site)
+        pedido.estado = "cancelado"
+        admin_instance.save_model(None, pedido, None, True)
+
+        self.var_aeris_m.refresh_from_db()
+        self.assertEqual(self.var_aeris_m.stock, 5)
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_11_persistencia_snapshot_talle_al_eliminar_variante(self, mock_mp):
+        """Verifica que si una variante se elimina, el talle histórico quede intacto en DetallePedido."""
+        mock_mp.return_value = {"id": "mp_snap", "checkout_url": "https://mp.com"}
+
+        self.client.post(
+            reverse("agregar_carrito", args=[self.prenda_aeris.id]),
+            {"variante_id": self.var_aeris_s.id, "cantidad": 1},
+        )
+        token = self._obtener_token_checkout()
+        self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+
+        pedido = Pedido.objects.latest("id")
+        detalle = pedido.detalles.first()
+        self.assertEqual(detalle.talle, "S")
+        self.assertEqual(detalle.variante, self.var_aeris_s)
+
+        # Eliminar la variante
+        self.var_aeris_s.delete()
+
+        detalle.refresh_from_db()
+        self.assertIsNone(detalle.variante)  # on_delete=SET_NULL
+        self.assertEqual(detalle.talle, "S")  # El snapshot del talle sigue intacto
+        self.assertIn("Talle S", str(detalle))
+
+    @patch("productos.views.crear_orden_mercadopago")
+    def test_12_compatibilidad_checkout_carrito_legado(self, mock_mp):
+        """Verifica que un carrito legado sin variante se procese en checkout sin error."""
+        mock_mp.return_value = {"id": "mp_leg", "checkout_url": "https://mp.com"}
+
+        prenda_legada = Prenda.objects.create(
+            nombre="Pañuelo Vintage",
+            precio=Decimal("4000.00"),
+            stock=5,
+            disponible=True,
+        )
+
+        session = self.client.session
+        session["carrito"] = {str(prenda_legada.id): 2}
+        session.save()
+
+        token = self._obtener_token_checkout()
+        res = self.client.post(reverse("confirmar_compra"), self._datos_cliente(token))
+        self.assertEqual(res.status_code, 302)
+
+        pedido = Pedido.objects.latest("id")
+        self.assertEqual(pedido.total, Decimal("8000.00"))
+        prenda_legada.refresh_from_db()
+        self.assertEqual(prenda_legada.stock, 3)
+
+    def test_13_integracion_mercado_pago_items_con_talle(self):
+        """Verifica que obtener_items_pedido incluya el talle en el título del artículo para Mercado Pago."""
+        from .views import obtener_items_pedido
+
+        pedido = Pedido.objects.create(
+            nombre_cliente="Ana Lopez",
+            email_cliente="ana@example.com",
+            direccion="Calle 456",
+            total=Decimal("15000.00"),
+        )
+        DetallePedido.objects.create(
+            pedido=pedido,
+            prenda=self.prenda_aeris,
+            variante=self.var_aeris_m,
+            talle="M",
+            nombre_prenda=self.prenda_aeris.nombre,
+            precio_unitario=self.prenda_aeris.precio,
+            cantidad=1,
+            subtotal=Decimal("15000.00"),
+        )
+
+        items = obtener_items_pedido(pedido)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Remera Aeris Polartec (Talle M)")
+        self.assertEqual(items[0]["quantity"], 1)
+        self.assertEqual(items[0]["unit_price"], "15000.00")
+
+
+
+

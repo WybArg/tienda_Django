@@ -77,6 +77,12 @@ def generar_pdf_presupuesto(presupuesto):
         leading=14,
     )
 
+    texto_centro = ParagraphStyle(
+        "TextoCentroPresupuesto",
+        parent=texto,
+        alignment=TA_CENTER,
+    )
+
     texto_derecha = ParagraphStyle(
         "TextoDerechaPresupuesto",
         parent=texto,
@@ -137,6 +143,7 @@ def generar_pdf_presupuesto(presupuesto):
     filas = [
         [
             "Producto",
+            "Talle",
             "Cantidad",
             "Precio unitario",
             "Subtotal",
@@ -146,9 +153,23 @@ def generar_pdf_presupuesto(presupuesto):
     detalles = presupuesto.detalles.all()
 
     for detalle in detalles:
+        talle_str = (detalle.talle or "").strip()
+        color_str = ""
+        if detalle.variante and detalle.variante.color:
+            color_str = detalle.variante.color.strip()
+
+        if not talle_str or talle_str.lower() in ("único", "unico"):
+            talle_display = "-"
+        else:
+            if color_str:
+                talle_display = f"{talle_str} ({color_str})"
+            else:
+                talle_display = talle_str
+
         filas.append(
             [
                 Paragraph(escape(detalle.nombre_prenda), texto),
+                Paragraph(escape(talle_display), texto_centro),
                 str(detalle.cantidad),
                 formatear_importe(detalle.precio_unitario),
                 formatear_importe(detalle.subtotal),
@@ -158,9 +179,10 @@ def generar_pdf_presupuesto(presupuesto):
     tabla = Table(
         filas,
         colWidths=[
-            75 * mm,
-            20 * mm,
-            35 * mm,
+            60 * mm,
+            25 * mm,
+            18 * mm,
+            32 * mm,
             35 * mm,
         ],
         repeatRows=1,
@@ -196,6 +218,12 @@ def generar_pdf_presupuesto(presupuesto):
                 (
                     "ALIGN",
                     (1, 1),
+                    (1, -1),
+                    "CENTER",
+                ),
+                (
+                    "ALIGN",
+                    (2, 1),
                     (-1, -1),
                     "RIGHT",
                 ),

@@ -73,10 +73,24 @@ WSGI_APPLICATION = 'tienda.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
+def _get_required_env(name):
+    value = os.environ.get(name, '').strip()
+    if not value:
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured(
+            f"Falta la variable de entorno obligatoria '{name}' para configurar PostgreSQL."
+        )
+    return value
+
+
 DATABASES = {
     'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': _get_required_env('POSTGRES_DB'),
+        'USER': _get_required_env('POSTGRES_USER'),
+        'PASSWORD': _get_required_env('POSTGRES_PASSWORD'),
+        'HOST': _get_required_env('POSTGRES_HOST'),
+        'PORT': _get_required_env('POSTGRES_PORT'),
     }
 }
 

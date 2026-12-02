@@ -1,7 +1,13 @@
 from django.contrib import admin
-from .models import Prenda, Pedido, DetallePedido
+from .models import Prenda, Pedido, DetallePedido, VariantePrenda
 from django.db import transaction
 from django.core.exceptions import ValidationError
+
+
+class VariantePrendaInline(admin.TabularInline):
+    model = VariantePrenda
+    extra = 1
+    fields = ("talle", "color", "stock", "disponible", "sku")
 
 
 @admin.register(Prenda)
@@ -12,14 +18,39 @@ class PrendaAdmin(admin.ModelAdmin):
         "precio",
         "stock",
         "disponible",
+        "resumen_talles",
     )
 
     list_filter = ("categoria", "disponible")
     search_fields = ("nombre", "descripcion")
-    list_editable = ("precio", "stock", "disponible")
+    list_editable = ("precio", "disponible")
     list_display_links = ("nombre",)
+    readonly_fields = ("stock",)
     list_per_page = 25
     ordering = ("nombre",)
+    inlines = [VariantePrendaInline]
+
+    def resumen_talles(self, obj):
+        variantes = obj.variantes.filter(disponible=True)
+        if not variantes.exists():
+            return "Sin variantes activas"
+        return ", ".join([f"{v.talle} ({v.stock})" for v in variantes])
+
+    resumen_talles.short_description = "Talles y Stock"
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        form.instance.actualizar_stock_total()
+
+
+@admin.register(VariantePrenda)
+class VariantePrendaAdmin(admin.ModelAdmin):
+    list_display = ("prenda", "talle", "color", "stock", "disponible", "sku")
+    list_filter = ("disponible", "talle", "prenda__categoria")
+    search_fields = ("prenda__nombre", "talle", "sku")
+    list_editable = ("stock", "disponible")
+    ordering = ("prenda", "talle")
+    list_per_page = 25
 
 
 class DetallePedidoInline(admin.TabularInline):
@@ -30,6 +61,8 @@ class DetallePedidoInline(admin.TabularInline):
 
     readonly_fields = (
         "prenda",
+        "variante",
+        "talle",
         "nombre_prenda",
         "precio_unitario",
         "cantidad",
@@ -92,48 +125,8 @@ class PedidoAdmin(admin.ModelAdmin):
                     pedido_actual.estado != "cancelado"
                     and obj.estado == "cancelado"
                 ):
-                    detalles = list(
-                        DetallePedido.objects.filter(
-                            pedido_id=obj.pk
-                        ).order_by("prenda_id")
-                    )
-
-                    cantidades_por_prenda = {}
-
-                    for detalle in detalles:
-                        cantidades_por_prenda[detalle.prenda_id] = (
-                            cantidades_por_prenda.get(
-                                detalle.prenda_id, 0
-                            )
-                            + detalle.cantidad
-                        )
-
-                    prendas = (
-                        Prenda.objects.select_for_update()
-                        .filter(
-                            id__in=cantidades_por_prenda.keys()
-                        )
-                        .order_by("id")
-                    )
-
-                    prendas_encontradas = {
-                        prenda.id: prenda for prenda in prendas
-                    }
-
-                    if len(prendas_encontradas) != len(
-                        cantidades_por_prenda
-                    ):
-                        raise ValidationError(
-                            "No se encontraron todas las prendas "
-                            "del pedido. No se modificó el stock."
-                        )
-
-                    for prenda_id, cantidad in (
-                        cantidades_por_prenda.items()
-                    ):
-                        prenda = prendas_encontradas[prenda_id]
-                        prenda.stock += cantidad
-                        prenda.save(update_fields=["stock"])
+                    from .views import _restaurar_stock_pedido
+                    _restaurar_stock_pedido(pedido_actual)
 
             super().save_model(request, obj, form, change)
 
@@ -181,6 +174,7 @@ class DetallePedidoAdmin(admin.ModelAdmin):
     list_display = (
         "pedido",
         "nombre_prenda",
+        "talle",
         "precio_unitario",
         "cantidad",
         "subtotal",
@@ -188,6 +182,7 @@ class DetallePedidoAdmin(admin.ModelAdmin):
 
     search_fields = (
         "nombre_prenda",
+        "talle",
         "pedido__nombre_cliente",
         "pedido__email_cliente",
     )

@@ -15,3 +15,4 @@ tzdata==2026.5
 urllib3==2.8.0
 openai==3.42.1
 reportlab==5.1.0
+psycopg2-binary==2.9.10

@@ -29,21 +29,23 @@ Permitir al cliente realizar cambios en una propuesta de presupuesto pendiente (
 - NO activar ante solicitudes de solo visualización de presupuestos históricos («ver historial», «mostrame mis presupuestos anteriores»).
 
 ## Herramientas disponibles
-- `modificar_presupuesto`: Actualiza la lista completa de items (`prenda_id` y `cantidad`) y observaciones de la propuesta pendiente en la base de datos.
+- `modificar_presupuesto`: Actualiza la propuesta pendiente en la base de datos permitiendo ajustar cantidades, cambiar talles (`nuevo_talle`), agregar nuevos talles/variantes o quitar items específicos sin afectar a otros talles de la misma prenda.
 - `consultar_propuesta_actual`: Consulta y muestra los datos vigentes de la propuesta pendiente en la conversación activa sin requerir verificación de correo.
 - `preparar_modificacion_presupuesto_anterior`: Toma un presupuesto anterior existente y verificado del cliente, y prepara una nueva propuesta pendiente usando las prendas originales pero con los precios y stock vigentes.
-- `consultar_catalogo`: Solo requerida si el cliente desea incorporar un producto nuevo que no formaba parte de la propuesta previa.
+- `consultar_catalogo`: Solo requerida si el cliente desea incorporar un producto o talle nuevo que no formaba parte de la propuesta previa.
 
 ## Reglas de negocio e instrucciones especializadas
 1. **Obligatoriedad de ejecución técnica**:
    - Para aplicar modificaciones sobre la propuesta pendiente, es OBLIGATORIO invocar `modificar_presupuesto`.
    - NUNCA afirmar que la propuesta fue modificada si la herramienta `modificar_presupuesto` no fue ejecutada exitosamente.
-2. **Eficiencia en cambio de cantidades**:
-   - Si el cliente solo cambia la cantidad de un producto que ya figura en la propuesta pendiente (por ejemplo, cambiar de 3 a 2 unidades), NO volver a consultar el catálogo. Usar directamente el `prenda_id` existente con la nueva cantidad.
-3. **Lista completa de items**:
-   - Al invocar `modificar_presupuesto`, se debe enviar la lista COMPLETA y actualizada de items.
-   - Si se agrega una prenda, enviar las existentes más la nueva.
-   - Si se quita una prenda, enviar la lista sin la prenda removida.
+2. **Eficiencia en cambio de cantidades o talles**:
+   - Para cambiar el talle de una prenda existente: indicar `prenda_id`, `talle` actual (si aplica) y `nuevo_talle`. Por ejemplo: `{"prenda_id": id, "talle": "M", "nuevo_talle": "L"}`.
+   - Para cambiar la cantidad de un talle concreto: indicar `prenda_id`, `talle` y la nueva `cantidad`. No afecta a otros talles de la misma prenda.
+   - Para agregar un nuevo talle de la misma prenda: indicar `prenda_id`, `talle` y `cantidad`.
+   - Para quitar un talle: indicar `prenda_id`, `talle` y `cantidad: 0` (o `accion: "quitar"`).
+3. **Lista de items y granularidad**:
+   - Al invocar `modificar_presupuesto`, se puede enviar la lista de cambios o items a modificar.
+   - Si una prenda tiene varios talles en la propuesta, cada uno se gestiona con su talle respectivo.
 4. **Presupuesto original intacto**:
    - Al usar `preparar_modificacion_presupuesto_anterior`, el presupuesto original en la base de datos permanece INTACTO (no se altera ni se borra).
    - Se prepara una NUEVA propuesta pendiente.

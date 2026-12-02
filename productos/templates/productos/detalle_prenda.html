@@ -64,15 +64,42 @@
 
                 <div class="detalle-compra">
 
+                    {% for mensaje in messages %}
+                    <p class="mensaje">{{ mensaje }}</p>
+                    {% endfor %}
+
                     {% if prenda.disponible and prenda.stock > 0 %}
 
-                    <p class="stock">
+                    <p class="stock" id="stock-general">
                         <span class="indicador-stock"></span>
-                        Disponible · {{ prenda.stock }} unidades en stock
+                        <span id="stock-texto">Disponible · {{ prenda.stock }} unidades en stock</span>
                     </p>
 
-                    <form method="post" action="{% url 'agregar_carrito' prenda.id %}">
+                    <form method="post" action="{% url 'agregar_carrito' prenda.id %}" id="form-compra">
                         {% csrf_token %}
+
+                        {% if variantes %}
+                            {% if variantes.count == 1 and variantes.first.talle == "Único" %}
+                            <input type="hidden" name="variante_id" id="variante_id" value="{{ variantes.first.id }}">
+                            <p class="stock-talle">Talle: <strong>Único</strong> ({{ variantes.first.stock }} disponibles)</p>
+                            {% else %}
+                            <div class="detalle-talles" style="margin-bottom: 16px;">
+                                <label for="variante_id" style="display: block; margin-bottom: 6px; font-weight: 600;">
+                                    Talle
+                                </label>
+                                <select id="variante_id" name="variante_id" class="select-talle" required
+                                    style="width: 100%; padding: 10px 12px; border: 1px solid #ccc; border-radius: 4px; font-size: 14px; background: #fff;">
+                                    <option value="" disabled selected>-- Seleccioná un talle --</option>
+                                    {% for var in variantes %}
+                                    <option value="{{ var.id }}" data-stock="{{ var.stock }}" {% if var.stock <= 0 %}disabled{% endif %}>
+                                        Talle {{ var.talle }}{% if var.color %} - {{ var.color }}{% endif %}
+                                        {% if var.stock > 0 %}({{ var.stock }} disponibles){% else %}(Agotado){% endif %}
+                                    </option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            {% endif %}
+                        {% endif %}
 
                         <div class="detalle-cantidad">
                             <label for="cantidad">Cantidad</label>
@@ -81,10 +108,33 @@
                                 max="{{ prenda.stock }}" required>
                         </div>
 
-                        <button class="boton boton-agregar" type="submit">
+                        <button class="boton boton-agregar" type="submit" id="btn-agregar">
                             Agregar al carrito
                         </button>
                     </form>
+
+                    <script>
+                        (function() {
+                            var selectTalle = document.getElementById('variante_id');
+                            var inputCantidad = document.getElementById('cantidad');
+                            var stockTexto = document.getElementById('stock-texto');
+                            if (selectTalle && selectTalle.tagName === 'SELECT') {
+                                selectTalle.addEventListener('change', function() {
+                                    var opt = selectTalle.options[selectTalle.selectedIndex];
+                                    var stock = parseInt(opt.getAttribute('data-stock'), 10);
+                                    if (!isNaN(stock) && stock > 0) {
+                                        inputCantidad.max = stock;
+                                        if (parseInt(inputCantidad.value, 10) > stock) {
+                                            inputCantidad.value = 1;
+                                        }
+                                        if (stockTexto) {
+                                            stockTexto.textContent = 'Disponible · ' + stock + ' unidades en stock para el talle seleccionado';
+                                        }
+                                    }
+                                });
+                            }
+                        })();
+                    </script>
 
                     {% else %}
 

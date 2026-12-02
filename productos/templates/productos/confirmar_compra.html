@@ -54,6 +54,11 @@
                     <article class="linea-pedido">
                         <div class="info-linea-pedido">
                             <strong>{{ item.prenda.nombre }}</strong>
+                            {% if item.talle %}
+                            <p class="talle-pedido" style="margin: 2px 0 4px; font-size: 13px; color: #444;">
+                                Talle: <strong>{{ item.talle }}</strong>
+                            </p>
+                            {% endif %}
                             <p>Cantidad: {{ item.cantidad }}</p>
                         </div>
 

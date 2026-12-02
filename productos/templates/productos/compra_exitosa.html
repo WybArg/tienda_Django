@@ -152,6 +152,11 @@
 
                     <div class="info-linea-pedido">
                         <strong>{{ item.nombre_prenda }}</strong>
+                        {% if item.talle %}
+                        <p class="pedido-talle" style="margin: 2px 0 4px; font-size: 13px; color: #444;">
+                            Talle: <strong>{{ item.talle }}</strong>
+                        </p>
+                        {% endif %}
                         <p>Cantidad: {{ item.cantidad }}</p>
                         <p>Precio unitario: ${{ item.precio_unitario }}</p>
                     </div>

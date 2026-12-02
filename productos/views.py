@@ -45,8 +45,11 @@ def obtener_items_pedido(pedido):
     items_pedido = []
 
     for detalle in pedido.detalles.all().order_by("id"):
+        titulo = detalle.nombre_prenda
+        if detalle.talle:
+            titulo = f"{detalle.nombre_prenda} (Talle {detalle.talle})"
         items_pedido.append({
-            "title": detalle.nombre_prenda,
+            "title": titulo,
             "quantity": detalle.cantidad,
             "unit_price": str(detalle.precio_unitario),
         })
@@ -158,6 +161,68 @@ def crear_orden_mercadopago(pedido, url_retorno):
 
 
 
+def _restaurar_stock_pedido(pedido):
+    """
+    Restaura el stock de los artículos de un pedido cancelado.
+    Si el detalle tiene variante, repone a la variante y sincroniza la prenda padre.
+    Si es un pedido histórico sin variante, repone directamente a la prenda.
+    Debe ejecutarse dentro de un bloque transaction.atomic() con pedido bloqueado.
+    """
+    from .models import VariantePrenda
+
+    detalles = list(
+        DetallePedido.objects.filter(pedido=pedido).order_by("id")
+    )
+
+    cantidades_variantes = {}
+    cantidades_prendas_legacy = {}
+
+    for detalle in detalles:
+        if detalle.variante_id:
+            cantidades_variantes[detalle.variante_id] = (
+                cantidades_variantes.get(detalle.variante_id, 0)
+                + detalle.cantidad
+            )
+        else:
+            cantidades_prendas_legacy[detalle.prenda_id] = (
+                cantidades_prendas_legacy.get(detalle.prenda_id, 0)
+                + detalle.cantidad
+            )
+
+    # 1. Reponer stock a las variantes
+    if cantidades_variantes:
+        variantes = list(
+            VariantePrenda.objects.select_for_update()
+            .filter(id__in=cantidades_variantes.keys())
+            .order_by("id")
+        )
+        prendas_padre_ids = {v.prenda_id for v in variantes}
+        prendas_padre = {
+            p.id: p
+            for p in Prenda.objects.select_for_update()
+            .filter(id__in=prendas_padre_ids)
+            .order_by("id")
+        }
+
+        for var in variantes:
+            var.stock += cantidades_variantes[var.id]
+            var.save(update_fields=["stock"])
+
+        for p in prendas_padre.values():
+            p.actualizar_stock_total()
+
+    # 2. Reponer stock a prendas de pedidos históricos (sin variante)
+    if cantidades_prendas_legacy:
+        prendas_legacy = list(
+            Prenda.objects.select_for_update()
+            .filter(id__in=cantidades_prendas_legacy.keys())
+            .order_by("id")
+        )
+        for p in prendas_legacy:
+            p.stock += cantidades_prendas_legacy[p.id]
+            p.save(update_fields=["stock"])
+
+
 def cancelar_pedido_y_restaurar_stock(pedido_id):
     with transaction.atomic():
         pedido = Pedido.objects.select_for_update().get(
@@ -174,34 +239,7 @@ def cancelar_pedido_y_restaurar_stock(pedido_id):
         if pedido.estado == "cancelado":
             return
 
-        detalles = list(
-            DetallePedido.objects.filter(
-                pedido=pedido
-            ).order_by("prenda_id")
-        )
-
-        cantidades = {}
-
-        for detalle in detalles:
-            cantidades[detalle.prenda_id] = (
-                cantidades.get(detalle.prenda_id, 0)
-                + detalle.cantidad
-            )
-
-        prendas = list(
-            Prenda.objects.select_for_update()
-            .filter(id__in=cantidades.keys())
-            .order_by("id")
-        )
-
-        if len(prendas) != len(cantidades):
-            raise RuntimeError(
-                "No se pudo recuperar el stock de todas las prendas."
-            )
-
-        for prenda in prendas:
-            prenda.stock += cantidades[prenda.id]
-            prenda.save(update_fields=["stock"])
+        _restaurar_stock_pedido(pedido)
 
         pedido.estado = "cancelado"
         pedido.estado_pago = "rechazado"
@@ -250,13 +288,17 @@ def lista_prendas(request):
 
 def detalle_prenda(request, id):
     prenda = get_object_or_404(Prenda, id=id)
+    variantes = prenda.variantes.filter(disponible=True).order_by("id")
 
     return render(request, "productos/detalle_prenda.html", {
-        "prenda": prenda
+        "prenda": prenda,
+        "variantes": variantes,
     })
 
 
+@require_POST
 def agregar_carrito(request, id):
+    from .models import VariantePrenda
     prenda = get_object_or_404(Prenda, id=id)
     carrito = request.session.get("carrito", {})
 
@@ -272,45 +314,148 @@ def agregar_carrito(request, id):
     if cantidad_solicitada < 1:
         cantidad_solicitada = 1
 
-    cantidad_actual = carrito.get(str(id), 0)
+    variantes_activas = prenda.variantes.filter(disponible=True)
 
-    nueva_cantidad = cantidad_actual + cantidad_solicitada
+    variante = None
+    variante_id_post = request.POST.get("variante_id")
+    talle_post = request.POST.get("talle", "").strip()
 
-    # No superar el stock disponible.
-    carrito[str(id)] = min(nueva_cantidad, prenda.stock)
+    if variante_id_post:
+        try:
+            var_id_int = int(variante_id_post)
+            variante = prenda.variantes.filter(id=var_id_int).first()
+        except (ValueError, TypeError):
+            variante = None
+        if variante is None:
+            messages.error(request, "El talle seleccionado no es válido.")
+            return redirect("detalle_prenda", id=id)
+    elif talle_post:
+        variante = prenda.variantes.filter(talle__iexact=talle_post).first()
+        if variante is None:
+            messages.error(request, f"El talle '{talle_post}' no existe para esta prenda.")
+            return redirect("detalle_prenda", id=id)
+    else:
+        # Si la prenda tiene múltiples variantes disponibles, exigir selección de talle
+        if variantes_activas.count() > 1:
+            messages.error(request, "Por favor seleccioná un talle para continuar.")
+            return redirect("detalle_prenda", id=id)
+        elif variantes_activas.count() == 1:
+            variante = variantes_activas.first()
+        else:
+            variante = None
 
-    if cantidad_actual >= prenda.stock:
-        messages.error(request, "No hay más unidades disponibles.")
+    if variante is not None:
+        if not variante.disponible:
+            messages.error(request, f"El talle {variante.talle} de {prenda.nombre} no está disponible.")
+            return redirect("detalle_prenda", id=id)
+        if variante.stock <= 0:
+            messages.error(request, f"No hay stock disponible en talle {variante.talle} de {prenda.nombre}.")
+            return redirect("detalle_prenda", id=id)
+
+        item_key = str(variante.id)
+        stock_limite = variante.stock
+        nombre_item = f"{prenda.nombre} (Talle {variante.talle})"
+    else:
+        item_key = str(prenda.id)
+        stock_limite = prenda.stock
+        nombre_item = prenda.nombre
+
+    cantidad_actual = carrito.get(item_key, 0)
+    if isinstance(cantidad_actual, dict):
+        cantidad_actual = cantidad_actual.get("cantidad", 0)
+
+    if cantidad_actual >= stock_limite:
+        messages.error(request, f"Ya tenés el máximo disponible ({stock_limite} unidades) de {nombre_item} en el carrito.")
         return redirect("ver_carrito")
 
-    
+    nueva_cantidad = min(cantidad_actual + cantidad_solicitada, stock_limite)
+    carrito[item_key] = nueva_cantidad
     request.session["carrito"] = carrito
 
-    messages.success(request, "¡Prenda agregada al carrito!")
+    if variante is not None:
+        carrito_items_variante = request.session.get("carrito_items_variante", {})
+        carrito_items_variante[item_key] = True
+        request.session["carrito_items_variante"] = carrito_items_variante
+
+    messages.success(request, f"¡{nombre_item} agregada al carrito!")
     return redirect("ver_carrito")
 
 
 
 def ver_carrito(request):
+    from .models import VariantePrenda
     carrito = request.session.get("carrito", {})
+    carrito_items_variante = request.session.get("carrito_items_variante", {})
     productos_carrito = []
     total = Decimal("0.00")
 
-    for id_prenda, cantidad in carrito.items():
-        prenda = Prenda.objects.filter(id=id_prenda).first()
-
-        if prenda is None:
+    for item_key, cantidad in list(carrito.items()):
+        try:
+            item_id = int(item_key)
+            cant_num = int(cantidad)
+        except (ValueError, TypeError):
             continue
 
-        subtotal = prenda.precio * cantidad
+        if cant_num <= 0:
+            continue
 
-        productos_carrito.append({
-            "prenda": prenda,
-            "cantidad": cantidad,
-            "subtotal": subtotal,
-        })
+        es_item_variante = carrito_items_variante.get(str(item_key), False)
 
-        total += subtotal
+        if es_item_variante:
+            # 1. Resolver como VariantePrenda confirmada
+            variante = VariantePrenda.objects.filter(id=item_id).select_related("prenda").first()
+            if variante and variante.prenda:
+                prenda = variante.prenda
+                subtotal = prenda.precio * cant_num
+                total += subtotal
+                productos_carrito.append({
+                    "id": variante.id,
+                    "prenda": prenda,
+                    "variante": variante,
+                    "talle": variante.talle,
+                    "cantidad": cant_num,
+                    "stock": variante.stock,
+                    "subtotal": subtotal,
+                    "es_legado": False,
+                })
+                continue
+
+        # 2. Si no es variante registrada, intentar resolver como Prenda (artículo de sesión anterior sin talle)
+        prenda = Prenda.objects.filter(id=item_id).first()
+        if prenda:
+            subtotal = prenda.precio * cant_num
+            total += subtotal
+            # Verificar si la prenda tiene una única variante ("Único") sin ambigüedad
+            unica_var = prenda.variantes.filter(disponible=True).first() if prenda.variantes.filter(disponible=True).count() == 1 else None
+            talle_legado = unica_var.talle if (unica_var and unica_var.talle == "Único") else ""
+            productos_carrito.append({
+                "id": prenda.id,
+                "prenda": prenda,
+                "variante": unica_var,
+                "talle": talle_legado,
+                "cantidad": cant_num,
+                "stock": prenda.stock,
+                "subtotal": subtotal,
+                "es_legado": True if not talle_legado else False,
+            })
+            continue
+
+        # 3. Fallback en caso de que sea variante pero la sesión no tuviera el flag
+        variante = VariantePrenda.objects.filter(id=item_id).select_related("prenda").first()
+        if variante and variante.prenda:
+            prenda = variante.prenda
+            subtotal = prenda.precio * cant_num
+            total += subtotal
+            productos_carrito.append({
+                "id": variante.id,
+                "prenda": prenda,
+                "variante": variante,
+                "talle": variante.talle,
+                "cantidad": cant_num,
+                "stock": variante.stock,
+                "subtotal": subtotal,
+                "es_legado": False,
+            })
 
     return render(request, "productos/carrito.html", {
         "productos_carrito": productos_carrito,
@@ -322,9 +467,15 @@ def ver_carrito(request):
 @require_POST
 def eliminar_del_carrito(request, id):
     carrito = request.session.get("carrito", {})
-    carrito.pop(str(id), None)
-    request.session["carrito"] = carrito
-
+    carrito_items_variante = request.session.get("carrito_items_variante", {})
+    item_key = str(id)
+    if item_key in carrito:
+        carrito.pop(item_key, None)
+        request.session["carrito"] = carrito
+        if item_key in carrito_items_variante:
+            carrito_items_variante.pop(item_key, None)
+            request.session["carrito_items_variante"] = carrito_items_variante
+        messages.success(request, "Prenda eliminada del carrito.")
     return redirect("ver_carrito")
 
 
@@ -332,10 +483,13 @@ def eliminar_del_carrito(request, id):
 
 @require_POST
 def actualizar_cantidad(request, id):
-    prenda = get_object_or_404(Prenda, id=id)
+    from .models import VariantePrenda
+    prenda = Prenda.objects.filter(id=id).first()
     carrito = request.session.get("carrito", {})
+    carrito_items_variante = request.session.get("carrito_items_variante", {})
+    item_key = str(id)
 
-    if str(id) not in carrito:
+    if item_key not in carrito:
         return redirect("ver_carrito")
 
     try:
@@ -348,30 +502,53 @@ def actualizar_cantidad(request, id):
         messages.error(request, "La cantidad debe ser al menos 1.")
         return redirect("ver_carrito")
 
-    if not prenda.disponible or prenda.stock <= 0:
-        messages.error(
-            request,
-            f"{prenda.nombre} ya no está disponible."
-        )
-        return redirect("ver_carrito")
+    es_item_variante = carrito_items_variante.get(item_key, False)
 
-    if cantidad > prenda.stock:
-        messages.error(
-            request,
-            f"Solo hay {prenda.stock} unidades disponibles de {prenda.nombre}."
-        )
-        return redirect("ver_carrito")
+    # 1. Verificar si id corresponde a una variante
+    if es_item_variante:
+        variante = VariantePrenda.objects.filter(id=id).select_related("prenda").first()
+        if variante and variante.prenda:
+            prenda = variante.prenda
+            if not variante.disponible or variante.stock <= 0:
+                messages.error(request, f"{prenda.nombre} (Talle {variante.talle}) ya no está disponible.")
+                return redirect("ver_carrito")
+            if cantidad > variante.stock:
+                messages.error(request, f"Solo hay {variante.stock} unidades disponibles de {prenda.nombre} en talle {variante.talle}.")
+                return redirect("ver_carrito")
+    else:
+        # 2. Si no está registrado como variante, verificar si es prenda (artículo de sesión anterior)
+        if prenda:
+            if not prenda.disponible or prenda.stock <= 0:
+                messages.error(request, "La prenda ya no está disponible.")
+                return redirect("ver_carrito")
+            if cantidad > prenda.stock:
+                messages.error(request, f"Solo hay {prenda.stock} unidades disponibles de {prenda.nombre}.")
+                return redirect("ver_carrito")
+        else:
+            # Fallback a variante
+            variante = VariantePrenda.objects.filter(id=id).select_related("prenda").first()
+            if variante and variante.prenda:
+                prenda = variante.prenda
+                if not variante.disponible or variante.stock <= 0:
+                    messages.error(request, f"{prenda.nombre} (Talle {variante.talle}) ya no está disponible.")
+                    return redirect("ver_carrito")
+                if cantidad > variante.stock:
+                    messages.error(request, f"Solo hay {variante.stock} unidades disponibles de {prenda.nombre} en talle {variante.talle}.")
+                    return redirect("ver_carrito")
+            messages.error(request, f"Solo hay {prenda.stock} unidades disponibles de {prenda.nombre}.")
+            return redirect("ver_carrito")
 
-    carrito[str(id)] = cantidad
+    carrito[item_key] = cantidad
     request.session["carrito"] = carrito
-
     messages.success(request, "Cantidad actualizada.")
     return redirect("ver_carrito")
 
 
 
 def confirmar_compra(request):
+    from .models import VariantePrenda
     carrito = request.session.get("carrito", {})
+    carrito_items_variante = request.session.get("carrito_items_variante", {})
 
     if not carrito:
         messages.error(request, "El carrito está vacío.")
@@ -382,9 +559,9 @@ def confirmar_compra(request):
         productos_carrito = []
         total = Decimal("0.00")
 
-        for id_prenda, cantidad in carrito.items():
+        for item_key, cantidad in carrito.items():
             try:
-                id_numero = int(id_prenda)
+                id_numero = int(item_key)
                 cantidad_numero = int(cantidad)
             except (ValueError, TypeError):
                 messages.error(
@@ -393,37 +570,106 @@ def confirmar_compra(request):
                 )
                 return redirect("ver_carrito")
 
-            prenda = Prenda.objects.filter(id=id_numero).first()
+            es_variante = carrito_items_variante.get(str(item_key), False)
 
-            if prenda is None:
-                messages.error(
-                    request,
-                    "Una de las prendas ya no existe. Revisá el carrito.",
+            if es_variante:
+                variante = (
+                    VariantePrenda.objects.filter(id=id_numero)
+                    .select_related("prenda")
+                    .first()
                 )
-                return redirect("ver_carrito")
+                if variante is None or variante.prenda is None:
+                    messages.error(
+                        request,
+                        "Una de las prendas ya no existe. Revisá el carrito.",
+                    )
+                    return redirect("ver_carrito")
 
-            if not prenda.disponible or prenda.stock <= 0:
-                messages.error(
-                    request,
-                    f"{prenda.nombre} ya no está disponible.",
-                )
-                return redirect("ver_carrito")
+                prenda = variante.prenda
+                if not variante.disponible or not prenda.disponible or variante.stock <= 0:
+                    messages.error(
+                        request,
+                        f"{prenda.nombre} (Talle {variante.talle}) ya no está disponible.",
+                    )
+                    return redirect("ver_carrito")
 
-            if cantidad_numero <= 0 or cantidad_numero > prenda.stock:
-                messages.error(
-                    request,
-                    f"Solo hay {prenda.stock} unidades disponibles "
-                    f"de {prenda.nombre}. Actualizá la cantidad del carrito.",
-                )
-                return redirect("ver_carrito")
+                if cantidad_numero <= 0 or cantidad_numero > variante.stock:
+                    messages.error(
+                        request,
+                        f"Solo hay {variante.stock} unidades disponibles de "
+                        f"{prenda.nombre} en talle {variante.talle}. Actualizá la cantidad del carrito.",
+                    )
+                    return redirect("ver_carrito")
 
-            subtotal = prenda.precio * cantidad_numero
-            productos_carrito.append({
-                "prenda": prenda,
-                "cantidad": cantidad_numero,
-                "subtotal": subtotal,
-            })
-            total += subtotal
+                subtotal = prenda.precio * cantidad_numero
+                productos_carrito.append({
+                    "prenda": prenda,
+                    "variante": variante,
+                    "talle": variante.talle,
+                    "cantidad": cantidad_numero,
+                    "subtotal": subtotal,
+                })
+                total += subtotal
+            else:
+                # Ítem legado o sin variante
+                prenda = Prenda.objects.filter(id=id_numero).first()
+                variante = None
+                talle = ""
+
+                if prenda is None:
+                    # Fallback si era variante sin flag en sesión
+                    variante = (
+                        VariantePrenda.objects.filter(id=id_numero)
+                        .select_related("prenda")
+                        .first()
+                    )
+                    if variante and variante.prenda:
+                        prenda = variante.prenda
+                        talle = variante.talle
+                    else:
+                        messages.error(
+                            request,
+                            "Una de las prendas ya no existe. Revisá el carrito.",
+                        )
+                        return redirect("ver_carrito")
+                else:
+                    # Si tiene una única variante "Único", asociarla informativamente
+                    unica_var = (
+                        prenda.variantes.filter(disponible=True).first()
+                        if prenda.variantes.filter(disponible=True).count() == 1
+                        else None
+                    )
+                    if unica_var and unica_var.talle == "Único":
+                        variante = unica_var
+                        talle = "Único"
+
+                stock_disp = variante.stock if variante else prenda.stock
+                disp = (variante.disponible if variante else True) and prenda.disponible
+
+                if not disp or stock_disp <= 0:
+                    messages.error(
+                        request,
+                        f"{prenda.nombre} ya no está disponible.",
+                    )
+                    return redirect("ver_carrito")
+
+                if cantidad_numero <= 0 or cantidad_numero > stock_disp:
+                    messages.error(
+                        request,
+                        f"Solo hay {stock_disp} unidades disponibles "
+                        f"de {prenda.nombre}. Actualizá la cantidad del carrito.",
+                    )
+                    return redirect("ver_carrito")
+
+                subtotal = prenda.precio * cantidad_numero
+                productos_carrito.append({
+                    "prenda": prenda,
+                    "variante": variante,
+                    "talle": talle,
+                    "cantidad": cantidad_numero,
+                    "subtotal": subtotal,
+                })
+                total += subtotal
 
         checkout_token = request.session.get("checkout_token")
 
@@ -472,18 +718,27 @@ def confirmar_compra(request):
         messages.error(request, "Ingresá un correo electrónico válido.")
         return redirect("confirmar_compra")
 
-    # Validar las cantidades del carrito.
-    cantidades = {}
+    # Separar y validar cantidades del carrito (variantes vs legados).
+    cantidades_variantes = {}
+    cantidades_legados = {}
 
     try:
-        for id_prenda, cantidad in carrito.items():
-            id_numero = int(id_prenda)
+        for item_key, cantidad in carrito.items():
+            id_numero = int(item_key)
             cantidad_numero = int(cantidad)
 
             if id_numero <= 0 or cantidad_numero <= 0:
                 raise ValueError
 
-            cantidades[id_numero] = cantidad_numero
+            es_variante = carrito_items_variante.get(str(item_key), False)
+            if es_variante:
+                cantidades_variantes[id_numero] = (
+                    cantidades_variantes.get(id_numero, 0) + cantidad_numero
+                )
+            else:
+                cantidades_legados[id_numero] = (
+                    cantidades_legados.get(id_numero, 0) + cantidad_numero
+                )
 
     except (ValueError, TypeError):
         messages.error(
@@ -494,36 +749,113 @@ def confirmar_compra(request):
 
     try:
         # El pedido, los detalles, el stock y la orden de pago
-        # se procesan dentro de una única transacción de base de datos.
+        # se procesan dentro de una transacción atómica protegida contra concurrencia.
         with transaction.atomic():
-            prendas = list(
-                Prenda.objects.select_for_update()
-                .filter(id__in=cantidades.keys())
-                .order_by("id")
-            )
+            detalles_a_crear = []
+            total = Decimal("0.00")
+            prendas_padre_a_sincronizar = set()
 
-            if len(prendas) != len(cantidades):
-                raise ValueError(
-                    "Una de las prendas ya no existe. Revisá el carrito."
+            # 1. Procesar ítems legados si los hubiera
+            if cantidades_legados:
+                # Comprobar si algún id_legado no es Prenda sino VariantePrenda sin flag
+                ids_legados_a_consultar = list(cantidades_legados.keys())
+                prendas_legadas_db = {
+                    p.id: p
+                    for p in Prenda.objects.select_for_update()
+                    .filter(id__in=ids_legados_a_consultar)
+                    .order_by("id")
+                }
+
+                for id_leg, cant in list(cantidades_legados.items()):
+                    if id_leg not in prendas_legadas_db:
+                        # Reubicar como variante si existe
+                        cantidades_variantes[id_leg] = cant
+                        del cantidades_legados[id_leg]
+
+                for prenda in prendas_legadas_db.values():
+                    if prenda.id not in cantidades_legados:
+                        continue
+                    cantidad = cantidades_legados[prenda.id]
+
+                    if not prenda.disponible or cantidad > prenda.stock or prenda.stock <= 0:
+                        raise ValueError(
+                            f"No hay stock suficiente de {prenda.nombre}. "
+                            f"Disponibles: {prenda.stock}."
+                        )
+
+                    subtotal = prenda.precio * cantidad
+                    total += subtotal
+
+                    # Asociar variante transitoria si existe única
+                    unica_var = (
+                        prenda.variantes.filter(disponible=True).first()
+                        if prenda.variantes.filter(disponible=True).count() == 1
+                        else None
+                    )
+                    talle = unica_var.talle if (unica_var and unica_var.talle == "Único") else ""
+
+                    detalles_a_crear.append({
+                        "prenda": prenda,
+                        "variante": unica_var,
+                        "talle": talle,
+                        "nombre_prenda": prenda.nombre,
+                        "precio_unitario": prenda.precio,
+                        "cantidad": cantidad,
+                        "subtotal": subtotal,
+                        "es_legado": True,
+                    })
+
+            # 2. Procesar variantes
+            if cantidades_variantes:
+                variantes_db = list(
+                    VariantePrenda.objects.select_for_update()
+                    .filter(id__in=cantidades_variantes.keys())
+                    .select_related("prenda")
+                    .order_by("id")
                 )
 
-            items_pedido = []
-            total = Decimal("0.00")
-
-            # Comprobar todo el stock antes de descontar unidades.
-            for prenda in prendas:
-                cantidad = cantidades[prenda.id]
-
-                if not prenda.disponible or cantidad > prenda.stock:
+                if len(variantes_db) != len(cantidades_variantes):
                     raise ValueError(
-                        f"No hay stock suficiente de {prenda.nombre}. "
-                        f"Disponibles: {prenda.stock}."
+                        "Una de las prendas ya no existe. Revisá el carrito."
                     )
 
-                subtotal = prenda.precio * cantidad
-                items_pedido.append((prenda, cantidad, subtotal))
-                total += subtotal
+                # Bloquear prendas padre en orden determinista para evitar deadlocks y carreras
+                prendas_padre_ids = sorted({v.prenda_id for v in variantes_db})
+                prendas_padre_db = {
+                    p.id: p
+                    for p in Prenda.objects.select_for_update()
+                    .filter(id__in=prendas_padre_ids)
+                    .order_by("id")
+                }
 
+                for var in variantes_db:
+                    cantidad = cantidades_variantes[var.id]
+                    prenda = prendas_padre_db.get(var.prenda_id, var.prenda)
+
+                    if not var.disponible or not prenda.disponible or var.stock <= 0 or cantidad > var.stock:
+                        raise ValueError(
+                            f"No hay stock suficiente de {prenda.nombre} en talle {var.talle}. "
+                            f"Disponibles: {var.stock}."
+                        )
+
+                    subtotal = prenda.precio * cantidad
+                    total += subtotal
+
+                    detalles_a_crear.append({
+                        "prenda": prenda,
+                        "variante": var,
+                        "talle": var.talle,
+                        "nombre_prenda": prenda.nombre,
+                        "precio_unitario": prenda.precio,
+                        "cantidad": cantidad,
+                        "subtotal": subtotal,
+                        "es_legado": False,
+                    })
+
+            if not detalles_a_crear:
+                raise ValueError("El carrito no contiene productos válidos.")
+
+            # 3. Crear el pedido
             pedido = Pedido.objects.create(
                 nombre_cliente=nombre,
                 email_cliente=email,
@@ -534,18 +866,31 @@ def confirmar_compra(request):
                 mercadopago_idempotency_key=str(uuid.uuid4()),
             )
 
-            for prenda, cantidad, subtotal in items_pedido:
+            # 4. Crear los detalles del pedido y descontar el stock atómicamente
+            for item in detalles_a_crear:
                 DetallePedido.objects.create(
                     pedido=pedido,
-                    prenda=prenda,
-                    nombre_prenda=prenda.nombre,
-                    precio_unitario=prenda.precio,
-                    cantidad=cantidad,
-                    subtotal=subtotal,
+                    prenda=item["prenda"],
+                    variante=item["variante"],
+                    talle=item["talle"],
+                    nombre_prenda=item["nombre_prenda"],
+                    precio_unitario=item["precio_unitario"],
+                    cantidad=item["cantidad"],
+                    subtotal=item["subtotal"],
                 )
 
-                prenda.stock -= cantidad
-                prenda.save(update_fields=["stock"])
+                if item["es_legado"]:
+                    item["prenda"].stock -= item["cantidad"]
+                    item["prenda"].save(update_fields=["stock"])
+                else:
+                    var = item["variante"]
+                    var.stock -= item["cantidad"]
+                    var.save(update_fields=["stock"])
+                    prendas_padre_a_sincronizar.add(item["prenda"])
+
+            # 5. Sincronizar el stock total de las prendas cuyas variantes cambiaron
+            for prenda in prendas_padre_a_sincronizar:
+                prenda.actualizar_stock_total()
 
         # La transacción local ya terminó.
         # Ahora se solicita la orden a Mercado Pago.
@@ -565,7 +910,6 @@ def confirmar_compra(request):
         pedido.save(update_fields=["mercadopago_order_id"])
 
         checkout_url = datos_orden["checkout_url"]
-            
 
     except ValueError as error:
         messages.error(request, str(error))
@@ -580,6 +924,7 @@ def confirmar_compra(request):
 
         # Evitar que el cliente genere otro pedido con el mismo carrito.
         request.session["carrito"] = {}
+        request.session.pop("carrito_items_variante", None)
         request.session.pop("checkout_token", None)
 
         messages.warning(
@@ -594,6 +939,7 @@ def confirmar_compra(request):
     # El pedido sigue pendiente: todavía no es una compra aprobada.
     request.session["pedido_pago_id"] = pedido.id
     request.session["carrito"] = {}
+    request.session.pop("carrito_items_variante", None)
     request.session.pop("checkout_token", None)
 
     return redirect(checkout_url)

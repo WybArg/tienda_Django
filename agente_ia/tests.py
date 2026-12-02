@@ -5,7 +5,7 @@ from decimal import Decimal
 import json
 from unittest.mock import patch, MagicMock
 
-from productos.models import Prenda
+from productos.models import Prenda, VariantePrenda
 from agente_ia.models import (
     Conversacion,
     Mensaje,
@@ -21,7 +21,15 @@ from agente_ia.services import (
     cancelar_presupuesto_pendiente,
     conversar_con_agente,
     enviar_codigo_verificacion_presupuestos,
+    buscar_prendas,
+    obtener_prenda,
+    consultar_catalogo_para_agente,
+    generar_presupuesto,
+    guardar_presupuesto_pendiente,
+    consultar_propuesta_actual,
+    guardar_datos_cliente_presupuesto,
 )
+from agente_ia.pdf_presupuestos import generar_pdf_presupuesto
 from django.core.exceptions import ValidationError
 
 
@@ -1388,5 +1396,755 @@ class PersistenciaChatTest(TestCase):
         self.assertEqual(conv2.estado, "cerrada")
 
 
+class PresupuestosVariantesFase4Test(TestCase):
+    """
+    Pruebas automatizadas requeridas para la Fase 4:
+    Integración de variantes y talles en el sistema de presupuestos.
+    """
+
+    def setUp(self):
+        self.client = Client()
+
+        # 1. Prenda multi-talle
+        self.remera = Prenda.objects.create(
+            nombre="Remera Aeris Polartec",
+            descripcion="Remera deportiva transpirable",
+            categoria="hombre",
+            precio=Decimal("15000.00"),
+            stock=8,
+            disponible=True,
+        )
+        self.var_m = VariantePrenda.objects.create(
+            prenda=self.remera,
+            talle="M",
+            color="Azul",
+            sku="AERIS-M-AZU",
+            stock=5,
+            disponible=True,
+        )
+        self.var_l = VariantePrenda.objects.create(
+            prenda=self.remera,
+            talle="L",
+            color="Azul",
+            sku="AERIS-L-AZU",
+            stock=3,
+            disponible=True,
+        )
+        self.var_xl_agotada = VariantePrenda.objects.create(
+            prenda=self.remera,
+            talle="XL",
+            color="Azul",
+            sku="AERIS-XL-AZU",
+            stock=0,
+            disponible=True,
+        )
+
+        # 2. Prenda con talle único
+        self.gorra = Prenda.objects.create(
+            nombre="Gorra Trekking Patagonia",
+            descripcion="Gorra impermeable con visera",
+            categoria="accesorios",
+            precio=Decimal("8000.00"),
+            stock=12,
+            disponible=True,
+        )
+        self.var_gorra_unica = VariantePrenda.objects.create(
+            prenda=self.gorra,
+            talle="Único",
+            color="Negro",
+            sku="GORRA-TREK-PAT",
+            stock=12,
+            disponible=True,
+        )
+
+        # Conversación base
+        self.conv = Conversacion.objects.create(estado="abierta")
+
+    def test_01_consulta_catalogo_devuelve_variantes_y_talles_disponibles(self):
+        """1. Consulta de catálogo devuelve variantes y talles disponibles."""
+        res = consultar_catalogo_para_agente(termino="Aeris")
+        self.assertTrue(res["encontrado"])
+        p = res["productos"][0]
+        self.assertIn("talles_disponibles", p)
+        # M y L tienen stock > 0, XL tiene stock 0
+        self.assertIn("M", p["talles_disponibles"])
+        self.assertIn("L", p["talles_disponibles"])
+        self.assertNotIn("XL", p["talles_disponibles"])
+        self.assertEqual(len(p["variantes"]), 2)
+
+    def test_02_consulta_catalogo_producto_unico_no_muestra_lista_talles(self):
+        """2. Consulta de catálogo para producto de talle «Único» no muestra lista de talles innecesaria."""
+        res = consultar_catalogo_para_agente(termino="Gorra")
+        self.assertTrue(res["encontrado"])
+        # Al formatear la respuesta textual, no debe incluir la línea de talles
+        from agente_ia.services import _formatear_respuesta_catalogo
+        texto = _formatear_respuesta_catalogo(res["productos"], "Productos disponibles:")
+        self.assertNotIn("Talles disponibles", texto)
+
+    def test_03_preparar_propuesta_con_talle_especifico(self):
+        """3. Preparación de propuesta indicando talle específico guarda variante_id, talle y subtotales."""
+        resultado = guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"}],
+        )
+        self.assertTrue(resultado["guardado"])
+        self.assertEqual(resultado["total"], "30000.00")
+        item = resultado["productos"][0]
+        self.assertEqual(item["talle"], "M")
+        self.assertEqual(item["variante_id"], self.var_m.id)
+        self.assertEqual(item["subtotal"], "30000.00")
+
+    def test_04_preparar_propuesta_multiples_talles_sin_indicar_talle_lanza_error(self):
+        """4. Preparación de propuesta para producto con múltiples talles sin indicar talle solicita talle."""
+        with self.assertRaises(ValidationError) as ctx:
+            guardar_presupuesto_pendiente(
+                conversacion_id=self.conv.id,
+                items=[{"prenda_id": self.remera.id, "cantidad": 1}],
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("Por favor indicá qué talle necesitás", err_msg)
+        self.assertIn("M", err_msg)
+        self.assertIn("L", err_msg)
+
+    def test_05_preparar_propuesta_multiples_talles_misma_prenda(self):
+        """5. Preparación de propuesta con múltiples talles de la misma prenda genera items separados."""
+        resultado = guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[
+                {"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"},
+                {"prenda_id": self.remera.id, "cantidad": 3, "talle": "L"},
+            ],
+        )
+        self.assertTrue(resultado["guardado"])
+        self.assertEqual(len(resultado["productos"]), 2)
+        # Subtotales: 2 * 15000 = 30000, 3 * 15000 = 45000 -> Total = 75000
+        self.assertEqual(resultado["total"], "75000.00")
+        talles = {p["talle"]: p for p in resultado["productos"]}
+        self.assertEqual(talles["M"]["cantidad"], 2)
+        self.assertEqual(talles["M"]["variante_id"], self.var_m.id)
+        self.assertEqual(talles["L"]["cantidad"], 3)
+        self.assertEqual(talles["L"]["variante_id"], self.var_l.id)
+
+    def test_06_preparar_propuesta_stock_insuficiente_variante(self):
+        """6. Preparación de propuesta con stock insuficiente en variante elegida es rechazada."""
+        with self.assertRaises(ValidationError) as ctx:
+            guardar_presupuesto_pendiente(
+                conversacion_id=self.conv.id,
+                items=[{"prenda_id": self.remera.id, "cantidad": 10, "talle": "M"}],
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("Stock insuficiente", err_msg)
+        self.assertIn("talle m", err_msg.lower())
+        self.assertIn("Stock actual: 5", err_msg)
+
+    def test_07_preparar_propuesta_talle_inexistente(self):
+        """7. Preparación de propuesta con talle inexistente o no disponible es rechazada."""
+        with self.assertRaises(ValidationError) as ctx:
+            guardar_presupuesto_pendiente(
+                conversacion_id=self.conv.id,
+                items=[{"prenda_id": self.remera.id, "cantidad": 1, "talle": "XXL"}],
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("no está disponible", err_msg)
+        self.assertIn("Talles disponibles:", err_msg)
+
+    def test_08_confirmacion_propuesta_con_variantes_persiste_y_no_descuenta_stock(self):
+        """8. Confirmación genera Presupuesto y DetallePresupuesto con variante_id y talle sin descontar stock."""
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"}],
+        )
+        guardar_datos_cliente_presupuesto(
+            conversacion_id=self.conv.id,
+            nombre="Juan Perez",
+            email="juan.perez@example.com",
+        )
+        presupuesto = confirmar_presupuesto_pendiente(self.conv.id)
+        self.assertIsNotNone(presupuesto)
+
+        detalles = presupuesto.detalles.all()
+        self.assertEqual(detalles.count(), 1)
+        det = detalles.first()
+        self.assertEqual(det.variante_id, self.var_m.id)
+        self.assertEqual(det.talle, "M")
+        self.assertEqual(det.cantidad, 2)
+        self.assertEqual(det.precio_unitario, Decimal("15000.00"))
+
+        # El stock de la variante NO debe haberse descontado
+        self.var_m.refresh_from_db()
+        self.assertEqual(self.var_m.stock, 5)
+
+    def test_09_modificacion_propuesta_cambio_de_talle(self):
+        """9. Modificación de propuesta: cambio de talle (de M a L) actualiza variante y talle."""
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "cantidad": 1, "talle": "M"}],
+        )
+        res_mod = modificar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "talle": "M", "nuevo_talle": "L"}],
+        )
+        self.assertEqual(len(res_mod["productos"]), 1)
+        item_mod = res_mod["productos"][0]
+        self.assertEqual(item_mod["talle"], "L")
+        self.assertEqual(item_mod["variante_id"], self.var_l.id)
+        self.assertEqual(item_mod["cantidad"], 1)
+
+    def test_10_modificacion_propuesta_cambio_cantidad_un_talle(self):
+        """10. Modificación de cantidad de un talle sin afectar a otro talle de la misma prenda."""
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[
+                {"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"},
+                {"prenda_id": self.remera.id, "cantidad": 3, "talle": "L"},
+            ],
+        )
+        res_mod = modificar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "talle": "M", "cantidad": 1}],
+        )
+        talles = {p["talle"]: p for p in res_mod["productos"]}
+        self.assertEqual(talles["M"]["cantidad"], 1)
+        self.assertEqual(talles["L"]["cantidad"], 3)
+        self.assertEqual(res_mod["total"], "60000.00")
+
+    def test_11_modificacion_propuesta_eliminacion_un_talle(self):
+        """11. Modificación de propuesta: eliminación de un talle sin afectar a los demás."""
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[
+                {"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"},
+                {"prenda_id": self.remera.id, "cantidad": 3, "talle": "L"},
+            ],
+        )
+        res_mod = modificar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "talle": "M", "cantidad": 0}],
+        )
+        self.assertEqual(len(res_mod["productos"]), 1)
+        self.assertEqual(res_mod["productos"][0]["talle"], "L")
+        self.assertEqual(res_mod["productos"][0]["cantidad"], 3)
+        self.assertEqual(res_mod["total"], "45000.00")
+
+    def test_12_generacion_pdf_con_variantes_y_retrocompatibilidad(self):
+        """12. Generación de PDF con columna de talle y soporte para presupuestos históricos."""
+        presupuesto = Presupuesto.objects.create(
+            conversacion=self.conv,
+            nombre_cliente="Cliente PDF",
+            email_cliente="cliente@pdf.com",
+        )
+        # Detalle con variante y color
+        DetallePresupuesto.objects.create(
+            presupuesto=presupuesto,
+            prenda=self.remera,
+            variante=self.var_m,
+            talle="M",
+            nombre_prenda=self.remera.nombre,
+            cantidad=2,
+            precio_unitario=self.remera.precio,
+        )
+        # Detalle con talle único o histórico sin variante
+        DetallePresupuesto.objects.create(
+            presupuesto=presupuesto,
+            prenda=self.gorra,
+            variante=None,
+            talle="Único",
+            nombre_prenda=self.gorra.nombre,
+            cantidad=1,
+            precio_unitario=Decimal("15000.00"),
+        )
+
+        pdf_bytes = generar_pdf_presupuesto(presupuesto)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+        self.assertTrue(len(pdf_bytes) > 500)
+
+    def test_13_eliminacion_variante_no_rompe_presupuestos_historicos(self):
+        """13. Eliminación de variante del catálogo no rompe presupuestos históricos (SET_NULL y talle texto)."""
+        presupuesto = Presupuesto.objects.create(
+            conversacion=self.conv,
+            nombre_cliente="Cliente Histórico",
+            email_cliente="historico@test.com",
+        )
+        detalle = DetallePresupuesto.objects.create(
+            presupuesto=presupuesto,
+            prenda=self.remera,
+            variante=self.var_m,
+            talle="M",
+            nombre_prenda=self.remera.nombre,
+            cantidad=1,
+            precio_unitario=self.remera.precio,
+        )
+
+        # Eliminar la variante de la base de datos
+        self.var_m.delete()
+
+        detalle.refresh_from_db()
+        self.assertIsNone(detalle.variante)
+        self.assertEqual(detalle.talle, "M")
+
+        # Generar PDF debe seguir funcionando sin errores
+        pdf_bytes = generar_pdf_presupuesto(presupuesto)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_14_consultar_propuesta_actual_muestra_talles(self):
+        """14. consultar_propuesta_actual muestra los talles de cada prenda en la propuesta."""
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"}],
+        )
+        res = consultar_propuesta_actual(self.conv.id)
+        self.assertTrue(res["existe_propuesta"])
+        self.assertIn("Talle M", res["mensaje"])
+        self.assertEqual(res["productos"][0]["talle"], "M")
 
 
+class ConversacionVariantesFase5Test(TestCase):
+    """
+    Pruebas automatizadas deterministas de la Fase 5:
+    Integración conversacional, conservación de contexto, respuestas breves,
+    búsqueda por talle/color y modificaciones en lenguaje natural.
+    """
+
+    def setUp(self):
+        self.client = Client()
+
+        self.campera = Prenda.objects.create(
+            nombre="Campera Ansilta Crux",
+            descripcion="Campera técnica impermeable",
+            categoria="camperas",
+            precio=Decimal("80000.00"),
+            stock=10,
+            disponible=True,
+        )
+        self.var_camp_m = VariantePrenda.objects.create(
+            prenda=self.campera, talle="M", color="Negro", sku="CRUX-M-NEG", stock=4, disponible=True
+        )
+        self.var_camp_l = VariantePrenda.objects.create(
+            prenda=self.campera, talle="L", color="Negro", sku="CRUX-L-NEG", stock=4, disponible=True
+        )
+        self.var_camp_xl = VariantePrenda.objects.create(
+            prenda=self.campera, talle="XL", color="Negro", sku="CRUX-XL-NEG", stock=0, disponible=True
+        )
+
+        self.remera = Prenda.objects.create(
+            nombre="Remera Aeris Polartec",
+            descripcion="Remera deportiva",
+            categoria="remeras",
+            precio=Decimal("15000.00"),
+            stock=10,
+            disponible=True,
+        )
+        self.var_rem_s = VariantePrenda.objects.create(
+            prenda=self.remera, talle="S", color="Azul", sku="AERIS-S-AZU", stock=3, disponible=True
+        )
+        self.var_rem_m = VariantePrenda.objects.create(
+            prenda=self.remera, talle="M", color="Azul", sku="AERIS-M-AZU", stock=4, disponible=True
+        )
+        self.var_rem_l = VariantePrenda.objects.create(
+            prenda=self.remera, talle="L", color="Rojo", sku="AERIS-L-ROJ", stock=3, disponible=True
+        )
+
+        self.gorra = Prenda.objects.create(
+            nombre="Gorra Trekking",
+            descripcion="Gorra liviana",
+            categoria="accesorios",
+            precio=Decimal("8000.00"),
+            stock=6,
+            disponible=True,
+        )
+        self.var_gorra = VariantePrenda.objects.create(
+            prenda=self.gorra, talle="Único", color="Gris", sku="GORRA-UNI", stock=6, disponible=True
+        )
+
+        self.conv = Conversacion.objects.create(session_key="test-fase5", estado="abierta")
+
+    def test_01_solicitud_presupuesto_sin_talle_guarda_solicitud_pendiente(self):
+        """1. Solicitud de presupuesto sin talle registra solicitud pendiente."""
+        from agente_ia.services import obtener_solicitud_pendiente_talle
+        with self.assertRaises(ValidationError):
+            guardar_presupuesto_pendiente(
+                conversacion_id=self.conv.id,
+                items=[{"prenda_id": self.campera.id, "cantidad": 2}],
+            )
+        sol = obtener_solicitud_pendiente_talle(self.conv.id)
+        self.assertIsNotNone(sol)
+        self.assertEqual(sol["prenda_id"], self.campera.id)
+        self.assertEqual(sol["cantidad"], 2)
+
+    def test_02_respuesta_posterior_con_un_talle(self):
+        """2. Respuesta posterior con un talle ('L') prepara la propuesta conservando producto y cantidad."""
+        from agente_ia.services import guardar_solicitud_pendiente_talle, resolver_respuesta_a_solicitud_pendiente
+        guardar_solicitud_pendiente_talle(self.conv.id, prenda_id=self.campera.id, cantidad=2, accion="preparar")
+        res = resolver_respuesta_a_solicitud_pendiente(self.conv.id, "L")
+        self.assertIsNotNone(res)
+        self.assertTrue(res["exito"])
+        self.conv.refresh_from_db()
+        items = self.conv.datos_presupuesto_pendiente["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["talle"], "L")
+        self.assertEqual(items[0]["cantidad"], 2)
+
+    def test_03_distribucion_cantidades_entre_varios_talles(self):
+        """3. Distribución 'Una M y otra L' crea dos líneas separadas."""
+        from agente_ia.services import guardar_solicitud_pendiente_talle, resolver_respuesta_a_solicitud_pendiente
+        guardar_solicitud_pendiente_talle(self.conv.id, prenda_id=self.campera.id, cantidad=2, accion="preparar")
+        res = resolver_respuesta_a_solicitud_pendiente(self.conv.id, "Una M y otra L")
+        self.assertTrue(res["exito"])
+        self.conv.refresh_from_db()
+        items = self.conv.datos_presupuesto_pendiente["items"]
+        self.assertEqual(len(items), 2)
+        talles = {it["talle"]: it["cantidad"] for it in items}
+        self.assertEqual(talles, {"M": 1, "L": 1})
+
+    def test_04_consulta_catalogo_por_talle(self):
+        """4. Consulta de catálogo por talle ('camperas talle L') filtra correctamente."""
+        res = consultar_catalogo_para_agente(termino="camperas talle L")
+        self.assertTrue(res["encontrado"])
+        self.assertEqual(res["productos"][0]["id"], self.campera.id)
+        self.assertEqual(res["productos"][0]["talle_filtrado"], "L")
+        self.assertEqual(res["productos"][0]["stock_talle_filtrado"], 4)
+
+    def test_05_consulta_catalogo_por_color(self):
+        """5. Consulta de catálogo por color ('remera azul') filtra variantes por color."""
+        res = consultar_catalogo_para_agente(termino="remera azul")
+        self.assertTrue(res["encontrado"])
+        self.assertEqual(res["productos"][0]["id"], self.remera.id)
+        self.assertEqual(res["productos"][0]["color_filtrado"], "Azul")
+
+    def test_06_consulta_stock_de_una_variante(self):
+        """6. Consulta de stock de variante sin stock (XL) distingue sin stock vs inexistente."""
+        res_xl = consultar_catalogo_para_agente(termino="campera talle XL")
+        self.assertFalse(res_xl["encontrado"])
+        self.assertIn("no tiene stock disponible en talle XL", res_xl["mensaje"])
+
+        res_xxl = consultar_catalogo_para_agente(termino="campera talle XXL")
+        self.assertFalse(res_xxl["encontrado"])
+        self.assertIn("no se ofrece en talle XXL", res_xxl["mensaje"])
+
+    def test_07_respuesta_breve_a_pregunta_pendiente(self):
+        """7. Respuestas breves ('Las dos en M', 'Una de cada talle') se resuelven correctamente."""
+        from agente_ia.services import guardar_solicitud_pendiente_talle, resolver_respuesta_a_solicitud_pendiente
+        guardar_solicitud_pendiente_talle(self.conv.id, prenda_id=self.campera.id, cantidad=2, accion="preparar")
+        res = resolver_respuesta_a_solicitud_pendiente(self.conv.id, "Las dos en M")
+        self.assertTrue(res["exito"])
+        self.assertEqual(self.conv.datos_presupuesto_pendiente if False else Conversacion.objects.get(id=self.conv.id).datos_presupuesto_pendiente["items"][0]["talle"], "M")
+
+    def test_08_conservacion_producto_y_cantidad_entre_mensajes(self):
+        """8. Conservación de producto y cantidad en datos_presupuesto_pendiente entre turnos."""
+        from agente_ia.orchestrator import AgenteOrquestador
+        from agente_ia.services import guardar_solicitud_pendiente_talle
+        guardar_solicitud_pendiente_talle(self.conv.id, prenda_id=self.campera.id, cantidad=2, accion="preparar")
+        orq = AgenteOrquestador(conversacion_id=self.conv.id, cliente_groq=MagicMock())
+        resp = orq.conversar("Una M y otra L")
+        self.assertIn("Talle M", resp)
+        self.assertIn("Talle L", resp)
+        self.assertIn("160.000", resp)
+
+    def test_09_consulta_informativa_intermedia_sin_perder_propuesta(self):
+        """9. Consulta intermedia de catálogo no borra la propuesta y permite 'agregá una'."""
+        from agente_ia.orchestrator import AgenteOrquestador
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"}],
+        )
+        orq = AgenteOrquestador(conversacion_id=self.conv.id, cliente_groq=MagicMock())
+        resp_cat = orq.conversar("¿Qué camperas tenés?")
+        self.assertIn("Campera Ansilta Crux", resp_cat)
+
+        # La propuesta anterior sigue intacta
+        self.conv.refresh_from_db()
+        self.assertEqual(len(self.conv.datos_presupuesto_pendiente["items"]), 1)
+        self.assertEqual(self.conv.datos_presupuesto_pendiente["items"][0]["prenda_id"], self.remera.id)
+
+        # Ahora el cliente dice "Perfecto, agregá una" -> pregunta talle de la campera
+        resp_add = orq.conversar("Perfecto, agregá una")
+        self.assertIn("Campera Ansilta Crux", resp_add)
+        self.assertIn("talle", resp_add.lower())
+
+        # Responde el talle "L" -> se agrega sin perder las 2 remeras M
+        resp_talle = orq.conversar("L")
+        self.assertIn("Remera Aeris Polartec", resp_talle)
+        self.assertIn("Campera Ansilta Crux", resp_talle)
+
+    def test_10_modificacion_talle_en_lenguaje_natural(self):
+        """10. Modificación de talle: 'Cambiame una de las dos camperas a talle M'."""
+        from agente_ia.services import interpretar_y_aplicar_modificacion
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.campera.id, "cantidad": 2, "talle": "L"}],
+        )
+        res = interpretar_y_aplicar_modificacion(self.conv.id, "Cambiame una de las dos camperas a talle M")
+        self.assertTrue(res["exito"])
+        items = Conversacion.objects.get(id=self.conv.id).datos_presupuesto_pendiente["items"]
+        talles = {it["talle"]: it["cantidad"] for it in items}
+        self.assertEqual(talles, {"L": 1, "M": 1})
+
+    def test_11_modificacion_cantidad_talle_especifico(self):
+        """11. Modificación de cantidad de un talle específico: 'Aumentá a tres las remeras talle L'."""
+        from agente_ia.services import interpretar_y_aplicar_modificacion
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[
+                {"prenda_id": self.remera.id, "cantidad": 2, "talle": "M"},
+                {"prenda_id": self.remera.id, "cantidad": 1, "talle": "L"},
+            ],
+        )
+        res = interpretar_y_aplicar_modificacion(self.conv.id, "Aumentá a tres las remeras talle L")
+        self.assertTrue(res["exito"])
+        items = Conversacion.objects.get(id=self.conv.id).datos_presupuesto_pendiente["items"]
+        talles = {it["talle"]: it["cantidad"] for it in items}
+        self.assertEqual(talles["M"], 2)
+        self.assertEqual(talles["L"], 3)
+
+    def test_12_eliminacion_variante_de_propuesta(self):
+        """12. Eliminación de una variante: 'Sacá la campera talle M' conserva L."""
+        from agente_ia.services import interpretar_y_aplicar_modificacion
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[
+                {"prenda_id": self.campera.id, "cantidad": 1, "talle": "M"},
+                {"prenda_id": self.campera.id, "cantidad": 1, "talle": "L"},
+            ],
+        )
+        res = interpretar_y_aplicar_modificacion(self.conv.id, "Sacá la campera talle M")
+        self.assertTrue(res["exito"])
+        items = Conversacion.objects.get(id=self.conv.id).datos_presupuesto_pendiente["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["talle"], "L")
+
+    def test_13_manejo_referencias_ambiguas(self):
+        """13. Si hay múltiples productos distintos y no se nombra cuál modificar, pide aclaración."""
+        from agente_ia.services import interpretar_y_aplicar_modificacion
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[
+                {"prenda_id": self.campera.id, "cantidad": 1, "talle": "M"},
+                {"prenda_id": self.remera.id, "cantidad": 1, "talle": "M"},
+            ],
+        )
+        res = interpretar_y_aplicar_modificacion(self.conv.id, "Cambiá la cantidad a 3")
+        self.assertFalse(res["exito"])
+        self.assertIn("No pude identificar qué producto querés modificar", res["mensaje"])
+
+    def test_14_stock_insuficiente_en_respuesta_pendiente(self):
+        """14. Si responde con cantidad/talle superior al stock, rechaza sin guardar."""
+        from agente_ia.services import guardar_solicitud_pendiente_talle, resolver_respuesta_a_solicitud_pendiente
+        guardar_solicitud_pendiente_talle(self.conv.id, prenda_id=self.campera.id, cantidad=10, accion="preparar")
+        res = resolver_respuesta_a_solicitud_pendiente(self.conv.id, "M")
+        self.assertFalse(res["exito"])
+        self.assertIn("stock suficiente", res["mensaje"].lower())
+
+    def test_15_variante_inexistente_en_respuesta_pendiente(self):
+        """15. Si responde con talle inexistente, informa talles disponibles."""
+        from agente_ia.services import guardar_solicitud_pendiente_talle, resolver_respuesta_a_solicitud_pendiente
+        guardar_solicitud_pendiente_talle(self.conv.id, prenda_id=self.campera.id, cantidad=1, accion="preparar")
+        res = resolver_respuesta_a_solicitud_pendiente(self.conv.id, "XXL")
+        self.assertFalse(res["exito"])
+        self.assertIn("no está disponible", res["mensaje"].lower())
+
+    def test_16_respuesta_error_de_herramienta(self):
+        """16. Error en herramienta preparar_presupuesto retorna dict con error sin romper flujo."""
+        from agente_ia.orchestrator import AgenteOrquestador
+        orq = AgenteOrquestador(conversacion_id=self.conv.id, cliente_groq=MagicMock())
+        res, resp_dir, fue_mod = orq.ejecutar_herramienta(
+            nombre="preparar_presupuesto",
+            argumentos={"items": [{"prenda_id": self.campera.id, "cantidad": 2}]},
+            herramientas_permitidas={"preparar_presupuesto"},
+            correo_verificado=False,
+        )
+        self.assertIn("error", res)
+        self.assertFalse(fue_mod)
+
+    def test_17_conservacion_historial_al_navegar_y_regresar_al_chat(self):
+        """17. Al iniciar chat nuevamente en la misma sesión, se recupera el historial."""
+        resp1 = self.client.get("/chat/iniciar/")
+        conv_id = resp1.json()["conversacion_id"]
+        conv = Conversacion.objects.get(id=conv_id)
+        Mensaje.objects.create(conversacion=conv, tipo="cliente", contenido="Hola, busco camperas")
+        Mensaje.objects.create(conversacion=conv, tipo="agente", contenido="Tenemos Campera Crux")
+
+        resp2 = self.client.get("/chat/iniciar/")
+        self.assertEqual(resp2.json()["conversacion_id"], conv_id)
+        self.assertEqual(len(resp2.json()["historial"]), 2)
+
+    def test_18_confirmacion_formal_del_presupuesto(self):
+        """18. Solo 'CONFIRMAR PRESUPUESTO' confirma y persiste variantes sin descontar stock."""
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.campera.id, "cantidad": 1, "talle": "M"}],
+        )
+        guardar_datos_cliente_presupuesto(self.conv.id, "Ana Gomez", "ana@test.com")
+        pres = confirmar_presupuesto_pendiente(self.conv.id)
+        self.assertEqual(pres.detalles.first().talle, "M")
+        self.var_camp_m.refresh_from_db()
+        self.assertEqual(self.var_camp_m.stock, 4)
+
+    def test_19_compatibilidad_presupuestos_historicos(self):
+        """19. Presupuesto histórico sin variante ni talle sigue generando PDF correctamente."""
+        pres = Presupuesto.objects.create(conversacion=self.conv, nombre_cliente="Hist", email_cliente="h@test.com")
+        DetallePresupuesto.objects.create(
+            presupuesto=pres, prenda=self.campera, variante=None, talle="",
+            nombre_prenda=self.campera.nombre, cantidad=1, precio_unitario=self.campera.precio
+        )
+        pdf = generar_pdf_presupuesto(pres)
+        self.assertTrue(pdf.startswith(b"%PDF"))
+
+    def test_20_compatibilidad_productos_talle_unico(self):
+        """20. Producto con talle 'Único' se presupuesta directamente sin pedir talle."""
+        res = guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.gorra.id, "cantidad": 2}],
+        )
+        self.assertTrue(res["guardado"])
+        self.assertEqual(res["productos"][0]["talle"], "Único")
+
+
+
+
+
+
+class Fase8CatalogoRealYSeleccionTests(TestCase):
+    """Tests de Fase 8: catálogo real, sin alucinaciones ni sustitución de productos."""
+
+    def setUp(self):
+        self.conv = Conversacion.objects.create()
+        self.nike_pegasus = Prenda.objects.create(
+            nombre="Nike Pegasus 41",
+            precio=200000,
+            stock=7,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.nike_downshifter = Prenda.objects.create(
+            nombre="Nike Downshifter 13",
+            precio=150000,
+            stock=4,
+            categoria="otros",
+            disponible=True,
+        )
+
+    def test_consulta_zaparillas_nike_devuelve_solo_catalogo_real(self):
+        from agente_ia.services import resolver_consulta_catalogo_directa
+
+        resp = resolver_consulta_catalogo_directa(
+            "Buenas tarde, me gustaria ver las zaparillas Nike que tengas en la tienda",
+            conversacion_id=self.conv.id,
+        )
+        self.assertIsNotNone(resp)
+        self.assertIn("Nike Pegasus 41", resp)
+        self.assertIn("Nike Downshifter 13", resp)
+        self.assertNotIn("Air Max 270", resp)
+        self.assertNotIn("Air Jordan", resp)
+
+    def test_consulta_mostrame_algunas_opciones_devuelve_catalogo_real(self):
+        from agente_ia.services import resolver_consulta_catalogo_directa
+
+        resp = resolver_consulta_catalogo_directa(
+            "si mostrame algunas opciones",
+            conversacion_id=self.conv.id,
+        )
+        self.assertIsNotNone(resp)
+        self.assertIn("Nike Pegasus 41", resp)
+
+    def test_buscar_prenda_por_mencion_no_sustituye_producto_inexistente(self):
+        from agente_ia.services import _buscar_prenda_en_catalogo_por_mencion
+
+        self.assertIsNone(_buscar_prenda_en_catalogo_por_mencion("Zaparilla Nike Air Jordan"))
+        self.assertIsNone(_buscar_prenda_en_catalogo_por_mencion("zaparilla Nike Dunk High"))
+        self.assertEqual(
+            _buscar_prenda_en_catalogo_por_mencion("Nike Pegasus 41"),
+            self.nike_pegasus,
+        )
+
+
+class Fase81DatosClienteOTPYPDFTests(TestCase):
+    """Tests de Fase 8.1: datos reales del cliente, OTP oculto, expiración 10m/24h y PDF."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        self.prenda = Prenda.objects.create(
+            nombre="Nike Pegasus 41 Test",
+            precio=200000,
+            stock=5,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.variante = VariantePrenda.objects.create(
+            prenda=self.prenda, talle="42", color="Negro", stock=5
+        )
+        self.conv = Conversacion.objects.create(session_key="sess-fase81-a")
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.prenda.id, "variante_id": self.variante.id, "talle": "42", "cantidad": 1}],
+        )
+
+    def test_datos_reales_cliente_se_guardan_y_rechaza_placeholders(self):
+        from django.core.exceptions import ValidationError
+        from agente_ia.services import guardar_datos_cliente_presupuesto
+
+        with self.assertRaises(ValidationError):
+            guardar_datos_cliente_presupuesto(self.conv.id, "Cliente", "cliente@example.com")
+
+        res = guardar_datos_cliente_presupuesto(
+            self.conv.id, "Pablo Aguirre", "walter.y.brun@gmail.com"
+        )
+        self.assertTrue(res["guardado"])
+        self.conv.refresh_from_db()
+        self.assertEqual(res["nombre"], "Pablo Aguirre")
+        self.assertEqual(res["email"], "walter.y.brun@gmail.com")
+
+    def test_otp_no_se_expone_y_autoriza_24h_misma_sesion_y_pdf(self):
+        from datetime import timedelta
+        from django.core import mail
+        from django.core.exceptions import ValidationError
+        from django.utils import timezone
+        from agente_ia.models import VerificacionEmailPresupuesto
+        from agente_ia.services import (
+            enviar_codigo_verificacion_presupuestos,
+            verificar_codigo_presupuestos,
+            obtener_pdf_presupuesto,
+            confirmar_presupuesto_pendiente,
+            guardar_datos_cliente_presupuesto,
+        )
+
+        guardar_datos_cliente_presupuesto(self.conv.id, "Pablo Aguirre", "walter.y.brun@gmail.com")
+        conf = confirmar_presupuesto_pendiente(self.conv.id)
+        presupuesto_id = conf.id
+
+        # PDF bloqueado antes de verificar
+        with self.assertRaises(ValidationError):
+            obtener_pdf_presupuesto(self.conv.id, presupuesto_id)
+
+        # Enviar OTP: no debe estar en el retorno
+        res_envio = enviar_codigo_verificacion_presupuestos(self.conv.id, "walter.y.brun@gmail.com")
+        self.assertTrue(res_envio["enviado"])
+        self.assertNotRegex(str(res_envio), r"\b\d{6}\b")
+        self.assertEqual(len(mail.outbox), 1)
+        import re
+        m_code = re.search(r"\b(\d{6})\b", mail.outbox[0].body)
+        self.assertIsNotNone(m_code)
+        codigo_real = m_code.group(1)
+
+        # Código vencido (>10 minutos) es rechazado
+        verif = VerificacionEmailPresupuesto.objects.filter(session_key="sess-fase81-a").latest("id")
+        verif.fecha_expiracion = timezone.now() - timedelta(minutes=1)
+        verif.save()
+        with self.assertRaises(ValidationError):
+            verificar_codigo_presupuestos(self.conv.id, "walter.y.brun@gmail.com", codigo_real)
+
+        # Restaurar vigencia (<10 minutos) y verificar correctamente -> autoriza 24h
+        verif.fecha_expiracion = timezone.now() + timedelta(minutes=9)
+        verif.save()
+        res_verif = verificar_codigo_presupuestos(self.conv.id, "walter.y.brun@gmail.com", codigo_real)
+        self.assertTrue(res_verif["verificado"])
+        verif.refresh_from_db()
+        self.assertGreater(verif.fecha_expiracion, timezone.now() + timedelta(hours=23))
+
+        # PDF habilitado en la misma sesión
+        res_pdf = obtener_pdf_presupuesto(self.conv.id, presupuesto_id)
+        self.assertIn(f"/presupuestos/{presupuesto_id}/pdf", res_pdf["enlace"])
+
+        # Otra sesión NO está autorizada
+        otra_conv = Conversacion.objects.create(session_key="sess-fase81-b")
+        with self.assertRaises(ValidationError):
+            obtener_pdf_presupuesto(otra_conv.id, presupuesto_id)
