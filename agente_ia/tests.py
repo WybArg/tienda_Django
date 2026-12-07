@@ -2019,7 +2019,7 @@ class Fase8CatalogoRealYSeleccionTests(TestCase):
             nombre="Nike Downshifter 13",
             precio=150000,
             stock=4,
-            categoria="otros",
+            categoria="calzado",
             disponible=True,
         )
 
@@ -2148,3 +2148,575 @@ class Fase81DatosClienteOTPYPDFTests(TestCase):
         otra_conv = Conversacion.objects.create(session_key="sess-fase81-b")
         with self.assertRaises(ValidationError):
             obtener_pdf_presupuesto(otra_conv.id, presupuesto_id)
+
+
+class Fase82ContinuidadYSeleccionAcumulativaTests(TestCase):
+    """Tests obligatorios de Fase 8.2: selección acumulativa, presupuesto nuevo, erratas y despedidas."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        self.handball = Prenda.objects.create(
+            nombre="Zapatillas Handball Spezial",
+            precio=200000,
+            stock=6,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.var_handball = VariantePrenda.objects.create(
+            prenda=self.handball, talle="41", color="Azul", stock=6
+        )
+        self.adistar = Prenda.objects.create(
+            nombre="Zapatillas Adistar Control 3",
+            precio=210000,
+            stock=11,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.var_adistar = VariantePrenda.objects.create(
+            prenda=self.adistar, talle="42", color="Blanco", stock=11
+        )
+        self.nike = Prenda.objects.create(
+            nombre="Nike Pegasus 41",
+            precio=200000,
+            stock=7,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.conv = Conversacion.objects.create(session_key="sess-fase82")
+
+    def test_01_a_08_seleccion_acumulativa_completa(self):
+        from agente_ia.services import (
+            resolver_consulta_catalogo_directa,
+            interpretar_y_aplicar_modificacion,
+            obtener_seleccion_informativa,
+        )
+
+        # 1. Iniciar selección con 3 Handball Spezial
+        r1 = resolver_consulta_catalogo_directa("quiero 3 Zapatillas Handball Spezial", self.conv.id)
+        self.assertIn("600.000", r1)
+
+        # 4. Quitar 1 unidad sin alterar los demás
+        r2 = interpretar_y_aplicar_modificacion(self.conv.id, "ahora quiero sacar 1 Zapatillas Handball Spezial")
+        self.assertIsNotNone(r2)
+        sel = obtener_seleccion_informativa(self.conv.id)
+        self.assertEqual(sel["productos"][0]["cantidad"], 2)
+        self.assertEqual(sel["total"], 400000)
+
+        # 2. Agregar otro producto sin perder el anterior
+        r3 = resolver_consulta_catalogo_directa("ahora quiero añadir 1 Zapatillas Adistar Control 3", self.conv.id)
+        self.assertIsNone(r3)  # Debe derivar a modificación acumulativa
+        r3_mod = interpretar_y_aplicar_modificacion(self.conv.id, "ahora quiero añadir 1 Zapatillas Adistar Control 3")
+        self.assertIsNotNone(r3_mod)
+        sel = obtener_seleccion_informativa(self.conv.id)
+        self.assertEqual(len(sel["productos"]), 2)
+        self.assertEqual(sel["total"], 610000)
+
+        # 3. Agregar unidades de un producto ya seleccionado
+        interpretar_y_aplicar_modificacion(self.conv.id, "agregar 1 Zapatillas Adistar Control 3")
+        sel = obtener_seleccion_informativa(self.conv.id)
+        adistar_item = [x for x in sel["productos"] if x["prenda_id"] == self.adistar.id][0]
+        self.assertEqual(adistar_item["cantidad"], 2)
+
+        # 6. Cambiar una cantidad
+        interpretar_y_aplicar_modificacion(self.conv.id, "cambiar a 1 Zapatillas Adistar Control 3")
+        sel = obtener_seleccion_informativa(self.conv.id)
+        adistar_item = [x for x in sel["productos"] if x["prenda_id"] == self.adistar.id][0]
+        self.assertEqual(adistar_item["cantidad"], 1)
+
+        # 5. Retirar producto cuando su cantidad llega a cero
+        interpretar_y_aplicar_modificacion(self.conv.id, "quitar 2 Zapatillas Handball Spezial")
+        sel = obtener_seleccion_informativa(self.conv.id)
+        self.assertEqual(len(sel["productos"]), 1)
+        self.assertEqual(sel["productos"][0]["prenda_id"], self.adistar.id)
+        self.assertEqual(sel["total"], 210000)
+
+    def test_09_iniciar_presupuesto_nuevo_no_mezcla_seleccion(self):
+        from agente_ia.services import (
+            resolver_consulta_catalogo_directa,
+            obtener_seleccion_informativa,
+        )
+
+        resolver_consulta_catalogo_directa("quiero 2 Zapatillas Handball Spezial", self.conv.id)
+        resp = resolver_consulta_catalogo_directa("Quiero comenzar un presupuesto nuevo", self.conv.id)
+        self.assertIn("presupuesto nuevo", resp.lower())
+        sel = obtener_seleccion_informativa(self.conv.id)
+        self.assertFalse(sel and sel.get("productos"))
+
+    def test_10_y_11_despedida_no_altera_estado_y_permite_nueva_consulta(self):
+        from agente_ia.services import (
+            resolver_consulta_catalogo_directa,
+            obtener_seleccion_informativa,
+        )
+
+        resolver_consulta_catalogo_directa("quiero 2 Zapatillas Handball Spezial", self.conv.id)
+        resp_despedida = resolver_consulta_catalogo_directa("bueno eso es todo", self.conv.id)
+        self.assertIn("hasta luego", resp_despedida.lower())
+        sel = obtener_seleccion_informativa(self.conv.id)
+        self.assertEqual(sel["productos"][0]["cantidad"], 2)
+
+        resp_nueva = resolver_consulta_catalogo_directa("mostrame las zapatillas nike", self.conv.id)
+        self.assertIn("Nike Pegasus 41", resp_nueva)
+
+    def test_12_correccion_errata_marca_sin_inventar(self):
+        from agente_ia.services import resolver_consulta_catalogo_directa
+
+        resp = resolver_consulta_catalogo_directa("mostrame zapatillas nick", self.conv.id)
+        self.assertIn("Nike Pegasus 41", resp)
+        self.assertNotIn("Air Jordan", resp)
+
+
+class RegresionSeguridadOTPTests(TestCase):
+    """Tests de regresión OTP: respuesta determinista, sin exposición en chat ni historial."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        from agente_ia.services import guardar_datos_cliente_presupuesto, confirmar_presupuesto_pendiente
+
+        self.prenda = Prenda.objects.create(
+            nombre="Zapatillas OTP Test",
+            precio=100000,
+            stock=5,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.var = VariantePrenda.objects.create(prenda=self.prenda, talle="42", color="Negro", stock=5)
+        self.conv = Conversacion.objects.create(session_key="sess-regresion-otp")
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.prenda.id, "variante_id": self.var.id, "talle": "42", "cantidad": 1}],
+        )
+        guardar_datos_cliente_presupuesto(self.conv.id, "Pablo Aguirre", "walter.y.brun@gmail.com")
+        self.presupuesto = confirmar_presupuesto_pendiente(self.conv.id)
+
+    def test_solicitud_otp_determinista_y_bloqueo_123456(self):
+        from unittest.mock import MagicMock, patch
+        from agente_ia.orchestrator import AgenteOrquestador
+        from agente_ia.models import Mensaje
+
+        orq = AgenteOrquestador(self.conv.id)
+        resultado, resp_directa, _ = orq.ejecutar_herramienta(
+            "solicitar_codigo_verificacion",
+            {"email": "walter.y.brun@gmail.com"},
+            herramientas_permitidas=["solicitar_codigo_verificacion"],
+            correo_verificado=False,
+        )
+        self.assertTrue(resultado["enviado"])
+        self.assertIn("walter.y.brun@gmail.com", resp_directa)
+        self.assertNotRegex(resp_directa, r"\b\d{6}\b")
+        self.assertNotIn("10 minutos", resp_directa.lower())
+
+        # Si Ollama intenta inventar "El código es: 123456." sin herramienta, el guardrail lo bloquea
+        mock_msg = MagicMock()
+        mock_msg.content = "El código es: 123456."
+        mock_msg.tool_calls = None
+        mock_choice = MagicMock()
+        mock_choice.message = mock_msg
+        mock_resp = MagicMock()
+        mock_resp.choices = [mock_choice]
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = mock_resp
+
+        with patch("agente_ia.services.obtener_cliente_ia", return_value=mock_client):
+            resp_chat = orq.conversar("mi correo es walter.y.brun@gmail.com")
+            self.assertNotIn("123456", resp_chat)
+            self.assertNotRegex(resp_chat, r"\b\d{6}\b")
+            ultimo_msg = Mensaje.objects.filter(conversacion=self.conv).exclude(tipo="usuario").latest("id")
+            self.assertNotIn("123456", ultimo_msg.contenido)
+
+
+class OTPDeterministaYEnvioRealTests(TestCase):
+    """Tests de implementación correctiva: OTP determinista, reenvío y validación de send_mail."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        from agente_ia.services import guardar_datos_cliente_presupuesto, confirmar_presupuesto_pendiente
+
+        self.prenda = Prenda.objects.create(
+            nombre="Zapatillas OTP Determinista",
+            precio=150000,
+            stock=5,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.var = VariantePrenda.objects.create(prenda=self.prenda, talle="41", color="Azul", stock=5)
+        self.conv = Conversacion.objects.create(session_key="sess-otp-det")
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.prenda.id, "variante_id": self.var.id, "talle": "41", "cantidad": 1}],
+        )
+        guardar_datos_cliente_presupuesto(self.conv.id, "Walter Brun", "walter.y.brun@gmail.com")
+        self.presupuesto = confirmar_presupuesto_pendiente(self.conv.id)
+
+    def test_01_y_02_envio_y_reenvio_determinista_sin_tool_call(self):
+        from django.core import mail
+        from agente_ia.models import VerificacionEmailPresupuesto
+        from agente_ia.orchestrator import AgenteOrquestador
+
+        orq = AgenteOrquestador(self.conv.id)
+        # 1. Usuario envía su correo -> Django envía determinísticamente sin depender de Ollama
+        resp = orq.conversar("mi correo es walter.y.brun@gmail.com")
+        self.assertIn("walter.y.brun@gmail.com", resp)
+        self.assertNotRegex(resp, r"\b\d{6}\b")
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(VerificacionEmailPresupuesto.objects.filter(session_key="sess-otp-det").count(), 1)
+
+        # 2. Usuario dice que no recibió el código -> Django reenvía determinísticamente
+        resp_reenvio = orq.conversar("No me llegó el código")
+        self.assertIn("walter.y.brun@gmail.com", resp_reenvio)
+        self.assertNotRegex(resp_reenvio, r"\b\d{6}\b")
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_04_send_mail_devuelve_cero_invalida_codigo_y_falla(self):
+        from unittest.mock import patch
+        from django.core.exceptions import ValidationError
+        from agente_ia.models import VerificacionEmailPresupuesto
+        from agente_ia.services import enviar_codigo_verificacion_presupuestos
+
+        with patch("agente_ia.services.send_mail", return_value=0):
+            with self.assertRaises(ValidationError):
+                enviar_codigo_verificacion_presupuestos(self.conv.id, "walter.y.brun@gmail.com")
+
+        verif = VerificacionEmailPresupuesto.objects.filter(session_key="sess-otp-det").latest("id")
+        self.assertTrue(verif.usado)
+
+    def test_06_limite_tres_solicitudes_por_hora(self):
+        from django.core.exceptions import ValidationError
+        from agente_ia.services import enviar_codigo_verificacion_presupuestos
+
+        for _ in range(3):
+            enviar_codigo_verificacion_presupuestos(self.conv.id, "walter.y.brun@gmail.com")
+        with self.assertRaises(ValidationError):
+            enviar_codigo_verificacion_presupuestos(self.conv.id, "walter.y.brun@gmail.com")
+
+    def test_07_correo_distinto_al_presupuesto_es_rechazado(self):
+        from django.core.exceptions import ValidationError
+        from agente_ia.services import enviar_codigo_verificacion_presupuestos
+
+        with self.assertRaises(ValidationError):
+            enviar_codigo_verificacion_presupuestos(self.conv.id, "otro@gmail.com")
+
+
+class FlujoADescargaPresupuestoActualTests(TestCase):
+    """Tests de separación de flujos: Flujo A (actual sin OTP) vs Flujo B (historial con OTP)."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        from agente_ia.services import guardar_presupuesto_pendiente
+
+        self.prenda = Prenda.objects.create(
+            nombre="Zapatilla Flujo A",
+            precio=120000,
+            stock=5,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.var = VariantePrenda.objects.create(prenda=self.prenda, talle="42", color="Negro", stock=5)
+        self.conv = Conversacion.objects.create(session_key="sess-flujo-a")
+        guardar_presupuesto_pendiente(
+            conversacion_id=self.conv.id,
+            items=[{"prenda_id": self.prenda.id, "variante_id": self.var.id, "talle": "42", "cantidad": 1}],
+        )
+
+    def test_flujo_a_registra_nombre_apellido_correo_sin_otp_y_descarga_pdf(self):
+        from django.core import mail
+        from agente_ia.orchestrator import AgenteOrquestador
+        from agente_ia.models import Presupuesto
+
+        orq = AgenteOrquestador(self.conv.id)
+        r1 = orq.conversar("Quiero descargar el presupuesto que acabamos de armar")
+        self.assertIn("nombre, apellido y correo electrónico", r1)
+        self.assertEqual(len(mail.outbox), 0)
+
+        r2 = orq.conversar("Juan Pérez, juan@gmail.com")
+        self.assertIn("/pdf/", r2)
+        self.assertEqual(len(mail.outbox), 0)
+
+        pres = Presupuesto.objects.filter(conversacion=self.conv).latest("id")
+        self.assertEqual(pres.nombre_cliente, "Juan Pérez")
+        self.assertEqual(pres.email_cliente, "juan@gmail.com")
+
+        # Descarga HTTP permitida en la misma sesión sin OTP
+        session = self.client.session
+        session.save()
+        from django.contrib.sessions.models import Session
+        # Usar misma session_key
+        self.conv.session_key = session.session_key
+        self.conv.save(update_fields=["session_key"])
+        resp_pdf = self.client.get(f"/chat/presupuestos/{pres.id}/pdf/")
+        self.assertEqual(resp_pdf.status_code, 200)
+        self.assertEqual(resp_pdf["Content-Type"], "application/pdf")
+
+    def test_flujo_b_historial_sigue_protegido_por_otp(self):
+        from agente_ia.models import Presupuesto
+        otra_conv = Conversacion.objects.create(session_key="sess-otra-sesion")
+        pres_ant = Presupuesto.objects.create(
+            conversacion=otra_conv,
+            nombre_cliente="Juan Pérez",
+            email_cliente="juan@gmail.com",
+        )
+        session = self.client.session
+        session.save()
+        resp_pdf = self.client.get(f"/chat/presupuestos/{pres_ant.id}/pdf/")
+        self.assertEqual(resp_pdf.status_code, 403)
+
+
+class RegresionContinuidadPresupuestoTests(TestCase):
+    """Test de regresión: continuidad de productos de distintas categorías al armar presupuesto."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        self.remera = Prenda.objects.create(
+            nombre="Remera Adidas Essentials",
+            precio=44500,
+            stock=10,
+            categoria="remeras",
+            disponible=True,
+        )
+        VariantePrenda.objects.create(prenda=self.remera, talle="Único", color="Negro", stock=10)
+        self.pantalon = Prenda.objects.create(
+            nombre="Pantalón Columbia Tidal Roamer II Stretch",
+            precio=137000,
+            stock=5,
+            categoria="pantalones",
+            disponible=True,
+        )
+        VariantePrenda.objects.create(prenda=self.pantalon, talle="Único", color="Gris", stock=5)
+        self.campera_no_sel = Prenda.objects.create(
+            nombre="Campera Reebok Icon Classic",
+            precio=180000,
+            stock=5,
+            categoria="camperas",
+            disponible=True,
+        )
+        self.conv = Conversacion.objects.create(session_key="sess-reg-cont")
+
+    def test_escenario_completo_dos_productos_distintas_categorias_y_armar_presupuesto(self):
+        from agente_ia.orchestrator import AgenteOrquestador
+
+        orq = AgenteOrquestador(self.conv.id)
+        r1 = orq.conversar("Buenas tardes, quiero ver remeras Adidas.")
+        self.assertIn("Remera Adidas Essentials", r1)
+
+        r2 = orq.conversar("Quiero comprar 2 Remera Adidas Essentials.")
+        self.assertIn("89.000", r2)
+
+        r3 = orq.conversar("¿Tenés pantalones?")
+        self.assertIn("Pantalón Columbia Tidal Roamer II Stretch", r3)
+
+        r4 = orq.conversar("Dame 1 Pantalón Columbia Tidal Roamer II Stretch.")
+        self.assertIn("137.000", r4)
+
+        r5 = orq.conversar("Armame un presupuesto.")
+        self.assertIn("2 x Remera Adidas Essentials", r5)
+        self.assertIn("89.000", r5)
+        self.assertIn("1 x Pantalón Columbia Tidal Roamer II Stretch", r5)
+        self.assertIn("137.000", r5)
+        self.assertIn("226.000", r5)
+        self.assertIn("CONFIRMAR PRESUPUESTO", r5)
+        self.assertNotIn("Reebok", r5)
+
+        self.conv.refresh_from_db()
+        items_pend = self.conv.datos_presupuesto_pendiente.get("items", [])
+        self.assertEqual(len(items_pend), 2)
+
+
+class AuditoriaIntegralFiltrosVariantesPresupuestoTests(TestCase):
+    """Tests para Problemas A (filtros), B (selección talles) y C (continuidad presupuesto)."""
+
+    def setUp(self):
+        from productos.models import VariantePrenda
+        self.remera_adidas = Prenda.objects.create(
+            nombre="Remera Adidas Base Essentials 3 Stripes",
+            precio=44500,
+            stock=10,
+            categoria="remeras",
+            disponible=True,
+        )
+        self.var_xl = VariantePrenda.objects.create(prenda=self.remera_adidas, talle="XL", color="Negro", stock=5)
+        self.var_xxl = VariantePrenda.objects.create(prenda=self.remera_adidas, talle="XXL", color="Negro", stock=5)
+
+        self.zapa_campus = Prenda.objects.create(
+            nombre="Zapatillas Campus 00s Adidas",
+            precio=190000,
+            stock=6,
+            categoria="calzado",
+            disponible=True,
+        )
+        self.var_42 = VariantePrenda.objects.create(prenda=self.zapa_campus, talle="42", color="Negro", stock=3)
+        self.var_44 = VariantePrenda.objects.create(prenda=self.zapa_campus, talle="44", color="Negro", stock=3)
+
+        self.campera_reebok = Prenda.objects.create(
+            nombre="Campera Reebok Icon Elements Ft Fz",
+            precio=180000,
+            stock=5,
+            categoria="camperas",
+            disponible=True,
+        )
+        self.conv = Conversacion.objects.create(session_key="sess-auditoria-abc")
+
+    def test_problema_a_filtro_combinado_marca_y_categoria(self):
+        from agente_ia.services import resolver_consulta_catalogo_directa
+
+        r_rem = resolver_consulta_catalogo_directa("Quiero ver remeras Adidas", self.conv.id)
+        self.assertIn("Remera Adidas Base Essentials 3 Stripes", r_rem)
+        self.assertNotIn("Campus 00s", r_rem)
+
+        r_zapa = resolver_consulta_catalogo_directa("¿Tenés zapatillas Adidas?", self.conv.id)
+        self.assertIn("Zapatillas Campus 00s", r_zapa)
+        self.assertNotIn("Remera Adidas", r_zapa)
+
+        r_vacio = resolver_consulta_catalogo_directa("¿Tenés pantalones Adidas?", self.conv.id)
+        self.assertIn("no tenemos pantalones 'adidas'", r_vacio.lower())
+
+    def test_problema_b_y_c_seleccion_secuencial_talles_y_presupuesto_completo(self):
+        from agente_ia.orchestrator import AgenteOrquestador
+
+        orq = AgenteOrquestador(self.conv.id)
+        orq.conversar("Quiero 2 Remera Adidas Base Essentials 3 Stripes")
+        orq.conversar("Dame 1 Zapatillas Campus 00s Adidas")
+
+        r_prep = orq.conversar("Armame el presupuesto")
+        self.assertIn("Remera Adidas Base Essentials 3 Stripes", r_prep)
+        self.assertIn("XL", r_prep)
+
+        r_xl = orq.conversar("Selecciono XL")
+        self.assertNotIn("Reebok", r_xl)
+        self.assertIn("Zapatillas Campus 00s Adidas", r_xl)
+        self.assertIn("42", r_xl)
+
+        r_42 = orq.conversar("Selecciono 42")
+        self.assertIn("2 x Remera Adidas Base Essentials 3 Stripes (Talle XL)", r_42)
+        self.assertIn("1 x Zapatillas Campus 00s Adidas (Talle 42)", r_42)
+        self.assertIn("279.000", r_42)
+        self.assertIn("CONFIRMAR PRESUPUESTO", r_42)
+        self.assertNotIn("Reebok", r_42)
+
+        self.conv.refresh_from_db()
+        items = self.conv.datos_presupuesto_pendiente.get("items", [])
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["talle"], "XL")
+        self.assertEqual(items[1]["talle"], "42")
+
+
+class DescargaPresupuestoHistoricoEnrutamientoTests(TestCase):
+    """Tests para enrutamiento determinista de descarga de presupuestos históricos (sin caer al catálogo)."""
+
+    def setUp(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from agente_ia.models import Presupuesto, VerificacionEmailPresupuesto
+
+        self.conv = Conversacion.objects.create(session_key="sess-hist-pdf")
+        self.pres1 = Presupuesto.objects.create(
+            conversacion=self.conv,
+            nombre_cliente="Walter Brun",
+            email_cliente="walter.y.brun@gmail.com",
+        )
+        VerificacionEmailPresupuesto.objects.create(
+            email="walter.y.brun@gmail.com",
+            session_key="sess-hist-pdf",
+            codigo_hash="hash",
+            fecha_expiracion=timezone.now() + timedelta(hours=24),
+            usado=True,
+            verificado=True,
+        )
+
+    def test_un_solo_presupuesto_si_quiero_descargar_entrega_pdf(self):
+        from agente_ia.orchestrator import AgenteOrquestador
+        orq = AgenteOrquestador(self.conv.id)
+        resp = orq.conversar("Sí, quiero descargar")
+        self.assertIn(f"/chat/presupuestos/{self.pres1.id}/pdf/", resp)
+        resp2 = orq.conversar("quiero descargar el presupuesto")
+        self.assertIn(f"/chat/presupuestos/{self.pres1.id}/pdf/", resp2)
+
+    def test_varios_presupuestos_pregunta_cual_y_luego_selecciona_por_numero_y_primero(self):
+        from agente_ia.models import Presupuesto
+        from agente_ia.orchestrator import AgenteOrquestador
+
+        pres2 = Presupuesto.objects.create(
+            conversacion=self.conv,
+            nombre_cliente="Walter Brun",
+            email_cliente="walter.y.brun@gmail.com",
+        )
+        orq = AgenteOrquestador(self.conv.id)
+        r_preg = orq.conversar("Sí, quiero descargar")
+        self.assertIn("¿Cuál querés descargar?", r_preg)
+
+        r_num = orq.conversar(f"Presupuesto #{self.pres1.id}")
+        self.assertIn(f"/chat/presupuestos/{self.pres1.id}/pdf/", r_num)
+
+        r_prim = orq.conversar("El primero")
+        self.assertIn(f"/chat/presupuestos/{pres2.id}/pdf/", r_prim)
+
+        r_seg = orq.conversar("El segundo")
+        self.assertIn(f"/chat/presupuestos/{self.pres1.id}/pdf/", r_seg)
+
+        r_dir = orq.conversar(f"Quiero descargar el presupuesto número {self.pres1.id}")
+        self.assertIn(f"/chat/presupuestos/{self.pres1.id}/pdf/", r_dir)
+
+
+class VerificacionOTPContinuaHistorialTests(TestCase):
+    """Tests para verificar que tras validar OTP se muestra automáticamente el historial."""
+
+    def setUp(self):
+        from django.core import mail
+        from agente_ia.models import Presupuesto
+        from agente_ia.services import enviar_codigo_verificacion_presupuestos
+
+        self.conv = Conversacion.objects.create(session_key="sess-otp-hist-auto")
+        self.pres1 = Presupuesto.objects.create(
+            conversacion=self.conv,
+            nombre_cliente="Walter Brun",
+            email_cliente="walter.y.brun@gmail.com",
+        )
+        enviar_codigo_verificacion_presupuestos(self.conv.id, "walter.y.brun@gmail.com")
+        import re
+        m_code = re.search(r"\b(\d{6})\b", mail.outbox[-1].body)
+        self.codigo_real = m_code.group(1)
+
+    def test_otp_correcto_muestra_historial_automaticamente(self):
+        from agente_ia.orchestrator import AgenteOrquestador
+        orq = AgenteOrquestador(self.conv.id)
+        resp = orq.conversar(self.codigo_real)
+        self.assertIn("Correo electrónico verificado correctamente", resp)
+        self.assertIn(f"#{self.pres1.id}", resp)
+
+    def test_otp_incorrecto_no_muestra_historial(self):
+        from agente_ia.orchestrator import AgenteOrquestador
+        orq = AgenteOrquestador(self.conv.id)
+        resp = orq.conversar("000000")
+        self.assertNotIn(f"Presupuesto #{self.pres1.id}", resp)
+
+
+class AuditoriaNoCreacionPresupuestoEnHistorialTests(TestCase):
+    """Verifica que consultar el historial nunca crea presupuestos y que generar_presupuesto rechaza ítems vacíos."""
+
+    def test_consultar_historial_no_crea_presupuestos(self):
+        from django.core import mail
+        from agente_ia.models import Presupuesto
+        from agente_ia.orchestrator import AgenteOrquestador
+        import re
+
+        conv = Conversacion.objects.create(session_key="sess-no-create-hist")
+        Presupuesto.objects.create(
+            conversacion=conv,
+            nombre_cliente="Walter Brun",
+            email_cliente="walter.y.brun@gmail.com",
+        )
+        conteo_inicial = Presupuesto.objects.count()
+
+        orq = AgenteOrquestador(conv.id)
+        orq.conversar("walter.y.brun@gmail.com")
+        cod = re.search(r"\b(\d{6})\b", mail.outbox[-1].body).group(1)
+        orq.conversar(cod)
+        orq.conversar("Sí, quiero descargar")
+
+        self.assertEqual(Presupuesto.objects.count(), conteo_inicial)
+
+    def test_generar_presupuesto_rechaza_items_vacios(self):
+        from django.core.exceptions import ValidationError
+        from agente_ia.services import generar_presupuesto
+
+        with self.assertRaises(ValidationError):
+            generar_presupuesto(nombre_cliente="Walter Brun", email_cliente="walter.y.brun@gmail.com", items=[])

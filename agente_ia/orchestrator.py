@@ -410,7 +410,24 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
                     email=argumentos.get("email", ""),
                     codigo=argumentos.get("codigo", ""),
                 )
-                return resultado, None, False
+                res_hist = consultar_presupuestos_anteriores(
+                    conversacion_id=self.conversacion.id,
+                )
+                pres_list = res_hist.get("presupuestos") or []
+                if not pres_list:
+                    hist_txt = "No se encontraron presupuestos asociados a tu correo electrónico."
+                else:
+                    lineas_h = [f"Encontré {len(pres_list)} presupuesto(s) asociado(s) a tu correo:\n"]
+                    for pr in pres_list:
+                        pid_h = pr.get('presupuesto_id') or pr.get('id') or pr.get('numero') or ''
+                        lineas_h.append(f"Presupuesto #{pid_h} - Fecha: {pr.get('fecha', '')} - Total: ${pr.get('total', '')}")
+                        for det in pr.get("productos", []):
+                            lineas_h.append(f"- {det['nombre']} x {det['cantidad']} (${det['subtotal']})")
+                        lineas_h.append("")
+                    lineas_h.append("¿Deseás descargar alguno de estos presupuestos en PDF?")
+                    hist_txt = "\n".join(lineas_h)
+                respuesta_directa = f"Correo electrónico verificado correctamente.\n\n{hist_txt}"
+                return resultado, respuesta_directa, False
 
             else:
                 return {"error": "Herramienta desconocida."}, None, False
@@ -551,6 +568,270 @@ AGENT SKILLS SELECCIONADOS PARA ESTA INTERACCIÓN:
             or solicita_cambio_cantidad
             or any(p in mensaje_normalizado for p in ("sacar", "sacame", "sacá", "quitar", "quitame", "quitá", "eliminar", "eliminame", "eliminá", "borrar", "borrame"))
         )
+
+        # Flujo B: descarga de presupuesto histórico cuando el correo ya está verificado
+        if correo_verificado and not tiene_propuesta_activa and not tiene_seleccion_activa:
+            pend_hist = dict(self.conversacion.datos_presupuesto_pendiente or {})
+            esperando_sel_hist = bool(pend_hist.get("esperando_seleccion_pdf_historial"))
+            es_cmd_descarga_hist = bool(
+                re.search(
+                    r"\b(?:descargar|descargarlo|descarga|descargame|descarg[aá]|pdf|bajar)\b",
+                    mensaje_normalizado,
+                )
+            )
+            m_pres_hist = re.search(
+                r"(?:presupuesto\s*(?:#|n[uú]mero|nro\.?)?\s*|#\s*|n[uú]mero\s+)(\d+)\b",
+                mensaje_normalizado,
+            )
+            es_primero_hist = bool(re.search(r"\b(?:el\s+primero|primero)\b", mensaje_normalizado))
+            es_segundo_hist = bool(re.search(r"\b(?:el\s+segundo|segundo)\b", mensaje_normalizado))
+            if esperando_sel_hist or es_cmd_descarga_hist or m_pres_hist or es_primero_hist or es_segundo_hist:
+                from .models import VerificacionEmailPresupuesto, Presupuesto
+                from .services import obtener_pdf_presupuesto
+                verif_hist = (
+                    VerificacionEmailPresupuesto.objects.filter(
+                        session_key=self.conversacion.session_key,
+                        verificado=True,
+                        fecha_expiracion__gt=timezone.now(),
+                    )
+                    .order_by("-fecha_expiracion")
+                    .first()
+                )
+                if verif_hist:
+                    presupuestos_hist = list(
+                        Presupuesto.objects.filter(email_cliente__iexact=verif_hist.email).order_by("-id")
+                    )
+                    if not presupuestos_hist:
+                        return "No encontré presupuestos asociados a tu correo."
+                    target_id = None
+                    if m_pres_hist:
+                        target_id = int(m_pres_hist.group(1))
+                    elif es_primero_hist:
+                        target_id = presupuestos_hist[0].id
+                    elif es_segundo_hist and len(presupuestos_hist) >= 2:
+                        target_id = presupuestos_hist[1].id
+                    elif esperando_sel_hist and re.fullmatch(r"\d+", mensaje_normalizado.strip()):
+                        target_id = int(mensaje_normalizado.strip())
+                    elif len(presupuestos_hist) == 1 and es_cmd_descarga_hist:
+                        target_id = presupuestos_hist[0].id
+
+                    if target_id is not None:
+                        try:
+                            res_pdf = obtener_pdf_presupuesto(self.conversacion.id, target_id)
+                            pend_hist.pop("esperando_seleccion_pdf_historial", None)
+                            self.conversacion.datos_presupuesto_pendiente = pend_hist
+                            self.conversacion.save(update_fields=["datos_presupuesto_pendiente"])
+                            return (
+                                f"Podés descargar tu presupuesto en el siguiente enlace:\n\n"
+                                f"{res_pdf['mensaje']}"
+                            )
+                        except ValidationError as err_pdf:
+                            return err_pdf.messages[0] if err_pdf.messages else str(err_pdf)
+                    else:
+                        pend_hist["esperando_seleccion_pdf_historial"] = True
+                        self.conversacion.datos_presupuesto_pendiente = pend_hist
+                        self.conversacion.save(update_fields=["datos_presupuesto_pendiente"])
+                        ids_str = ", ".join(f"#{p.id}" for p in presupuestos_hist)
+                        return f"Tenés varios presupuestos disponibles ({ids_str}). ¿Cuál querés descargar?"
+
+        # Flujo A: descarga del presupuesto actual (sin OTP)
+        pendiente_pdf = dict(self.conversacion.datos_presupuesto_pendiente or {})
+        if pendiente_pdf.get("esperando_datos_para_pdf"):
+            m_email_a = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", mensaje_cliente)
+            if m_email_a:
+                email_a = m_email_a.group(0).strip().lower()
+                resto_a = mensaje_cliente.replace(m_email_a.group(0), " ")
+                resto_a = re.sub(r"(?i)\b(?:mi\s+nombre\s+es|soy|nombre|apellido|correo|email|mail|y)\b[:\s]*", " ", resto_a)
+                resto_a = re.sub(r"[,;:\.\-]+", " ", resto_a)
+                nombre_a = re.sub(r"\s+", " ", resto_a).strip()
+                if len(nombre_a.split()) >= 2:
+                    from django.core.validators import validate_email
+                    from django.urls import reverse
+                    from .models import Presupuesto
+                    from .services import (
+                        guardar_datos_cliente_presupuesto,
+                        confirmar_presupuesto_pendiente,
+                        obtener_seleccion_informativa,
+                        guardar_presupuesto_pendiente,
+                    )
+                    try:
+                        validate_email(email_a)
+                        pres_actual = Presupuesto.objects.filter(conversacion=self.conversacion).order_by("-id").first()
+                        if pres_actual and not pendiente_pdf.get("items"):
+                            pres_actual.nombre_cliente = nombre_a
+                            pres_actual.email_cliente = email_a
+                            pres_actual.save(update_fields=["nombre_cliente", "email_cliente"])
+                        else:
+                            if not pendiente_pdf.get("items"):
+                                sel_a = obtener_seleccion_informativa(self.conversacion.id)
+                                if sel_a and sel_a.get("items"):
+                                    guardar_presupuesto_pendiente(self.conversacion.id, sel_a["items"])
+                            guardar_datos_cliente_presupuesto(self.conversacion.id, nombre_a, email_a)
+                            pres_actual = confirmar_presupuesto_pendiente(self.conversacion.id)
+                        self.conversacion.refresh_from_db()
+                        pend_clean = dict(self.conversacion.datos_presupuesto_pendiente or {})
+                        pend_clean.pop("esperando_datos_para_pdf", None)
+                        self.conversacion.datos_presupuesto_pendiente = pend_clean
+                        self.conversacion.save(update_fields=["datos_presupuesto_pendiente"])
+                        enlace_a = reverse("agente_ia:descargar_presupuesto_pdf", kwargs={"presupuesto_id": pres_actual.id})
+                        return (
+                            f"¡Listo! Registré tu presupuesto #{pres_actual.id} a nombre de {nombre_a} ({email_a}).\n\n"
+                            f"[Descargar presupuesto #{pres_actual.id} en PDF]({enlace_a})"
+                        )
+                    except ValidationError as err_a:
+                        return err_a.messages[0] if err_a.messages else str(err_a)
+                return "Por favor indicame tu nombre, apellido y correo electrónico para preparar el PDF."
+
+        es_descarga_flujo_a = any(
+            p in mensaje_normalizado for p in ("descargar", "descarga", "descargame", "descargá", "pdf", "bajar")
+        )
+        if es_descarga_flujo_a and not es_solicitud_historial and not re.search(r"#\s*\d+", mensaje_cliente):
+            from django.urls import reverse
+            from .models import Presupuesto
+            from .services import obtener_seleccion_informativa
+            pres_actual = Presupuesto.objects.filter(conversacion=self.conversacion).order_by("-id").first()
+            sel_a = obtener_seleccion_informativa(self.conversacion.id)
+            if pres_actual or tiene_propuesta_activa or (sel_a and sel_a.get("items")):
+                if pres_actual and pres_actual.nombre_cliente and pres_actual.email_cliente and not tiene_propuesta_activa:
+                    enlace_a = reverse("agente_ia:descargar_presupuesto_pdf", kwargs={"presupuesto_id": pres_actual.id})
+                    return (
+                        f"Podés descargar tu presupuesto #{pres_actual.id} en el siguiente enlace:\n\n"
+                        f"[Descargar presupuesto #{pres_actual.id} en PDF]({enlace_a})"
+                    )
+                pendiente_pdf["esperando_datos_para_pdf"] = True
+                self.conversacion.datos_presupuesto_pendiente = pendiente_pdf
+                self.conversacion.save(update_fields=["datos_presupuesto_pendiente"])
+                return "¡Claro! Para registrar tu presupuesto y preparar el PDF, necesito tu nombre, apellido y correo electrónico."
+
+        es_solicitud_formalizar_presupuesto = bool(
+            re.search(
+                r"\b(?:armame|preparame|haceme|arm[aá]|prepar[aá]|hac[eé]|quiero)\s+(?:el|un)?\s*presupuesto\b",
+                mensaje_normalizado,
+            )
+        )
+        if es_solicitud_formalizar_presupuesto and not es_solicitud_historial:
+            from .services import (
+                obtener_seleccion_informativa,
+                guardar_presupuesto_pendiente,
+                _formatear_precio_ar,
+            )
+            sel_formal = obtener_seleccion_informativa(self.conversacion.id)
+            if sel_formal and sel_formal.get("items"):
+                from .services import guardar_solicitud_pendiente_talle
+                from productos.models import Prenda
+                for it_s in sel_formal["items"]:
+                    if not it_s.get("talle"):
+                        p_obj = Prenda.objects.filter(id=it_s.get("prenda_id"), disponible=True).first()
+                        if p_obj:
+                            talles_p = [
+                                v.talle for v in p_obj.variantes.filter(disponible=True, stock__gt=0).order_by("id")
+                                if v.talle != "Único"
+                            ]
+                            if talles_p:
+                                guardar_solicitud_pendiente_talle(
+                                    self.conversacion.id,
+                                    prenda_id=p_obj.id,
+                                    cantidad=it_s.get("cantidad", 1),
+                                    accion="seleccionar_talle_para_presupuesto",
+                                    talles_disponibles=talles_p,
+                                )
+                                return (
+                                    f"Por favor indicá qué talle necesitás para '{p_obj.nombre}'. "
+                                    f"Talles disponibles: {', '.join(talles_p)}."
+                                )
+                try:
+                    res_prep = guardar_presupuesto_pendiente(
+                        conversacion_id=self.conversacion.id,
+                        items=sel_formal["items"],
+                    )
+                    lineas_p = ["Preparé tu propuesta de presupuesto con los productos seleccionados:\n"]
+                    for it in res_prep.get("productos", []):
+                        t_lbl = f" (Talle {it['talle']})" if it.get("talle") and it["talle"] != "Único" else ""
+                        lineas_p.append(
+                            f"- {it['cantidad']} x {it['nombre']}{t_lbl}: {_formatear_precio_ar(it['subtotal'])}"
+                        )
+                    lineas_p.append(f"\n**Total: {_formatear_precio_ar(res_prep['total'])}**")
+                    lineas_p.append(
+                        "\nSi estás de acuerdo, indicame tu nombre, apellido y correo electrónico o respondé **CONFIRMAR PRESUPUESTO** para registrarlo."
+                    )
+                    return "\n".join(lineas_p)
+                except ValidationError as err_prep:
+                    return err_prep.messages[0] if err_prep.messages else str(err_prep)
+
+        if not correo_verificado:
+            m_codigo_otp = re.search(r"\b(\d{6})\b", mensaje_cliente)
+            if m_codigo_otp:
+                from .models import VerificacionEmailPresupuesto
+                verif_pend = (
+                    VerificacionEmailPresupuesto.objects.filter(
+                        session_key=self.conversacion.session_key,
+                        usado=False,
+                        verificado=False,
+                    )
+                    .order_by("-id")
+                    .first()
+                )
+                if verif_pend:
+                    from .services import verificar_codigo_presupuestos, consultar_presupuestos_anteriores
+                    try:
+                        verificar_codigo_presupuestos(
+                            conversacion_id=self.conversacion.id,
+                            email=verif_pend.email,
+                            codigo=m_codigo_otp.group(1),
+                        )
+                        res_hist = consultar_presupuestos_anteriores(
+                            conversacion_id=self.conversacion.id,
+                        )
+                        pres_list = res_hist.get("presupuestos") or []
+                        if not pres_list:
+                            hist_txt = "No se encontraron presupuestos asociados a tu correo electrónico."
+                        else:
+                            lineas_h = [f"Encontré {len(pres_list)} presupuesto(s) asociado(s) a tu correo:\n"]
+                            for pr in pres_list:
+                                pid_h = pr.get('presupuesto_id') or pr.get('id') or pr.get('numero') or ''
+                                lineas_h.append(f"Presupuesto #{pid_h} - Fecha: {pr.get('fecha', '')} - Total: ${pr.get('total', '')}")
+                                for det in pr.get("productos", []):
+                                    lineas_h.append(f"- {det['nombre']} x {det['cantidad']} (${det['subtotal']})")
+                                lineas_h.append("")
+                            lineas_h.append("¿Deseás descargar alguno de estos presupuestos en PDF?")
+                            hist_txt = "\n".join(lineas_h)
+                        return f"Correo electrónico verificado correctamente.\n\n{hist_txt}"
+                    except ValidationError as err_cod:
+                        return err_cod.messages[0] if err_cod.messages else str(err_cod)
+
+            m_email_otp = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", mensaje_cliente)
+            es_reenvio_otp = bool(
+                re.search(
+                    r"\b(?:no\s+(?:me\s+)?lleg[oó]|no\s+recib[ií]|reenviar|reenv[ií]o|mandame\s+otro|otro\s+c[oó]digo)\b",
+                    mensaje_normalizado,
+                )
+            )
+            if es_reenvio_otp or (m_email_otp and not tiene_propuesta_activa):
+                email_otp = m_email_otp.group(0).strip().lower() if m_email_otp else ""
+                if not email_otp and es_reenvio_otp:
+                    from .models import VerificacionEmailPresupuesto
+                    ult_verif = (
+                        VerificacionEmailPresupuesto.objects.filter(
+                            session_key=self.conversacion.session_key
+                        )
+                        .order_by("-id")
+                        .first()
+                    )
+                    if ult_verif:
+                        email_otp = ult_verif.email
+                if email_otp:
+                    from .services import enviar_codigo_verificacion_presupuestos
+                    try:
+                        res_otp = enviar_codigo_verificacion_presupuestos(
+                            conversacion_id=self.conversacion.id,
+                            email=email_otp,
+                        )
+                        return (
+                            f"Te enviamos un código de verificación a {res_otp['email']}. "
+                            "Cuando lo recibas, ingresalo aquí para verificar tu correo y habilitar la descarga del presupuesto."
+                        )
+                    except ValidationError as err_otp:
+                        return err_otp.messages[0] if err_otp.messages else str(err_otp)
 
         if es_solicitud_modificacion:
             from .services import interpretar_y_aplicar_modificacion

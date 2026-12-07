@@ -239,7 +239,7 @@ def enviar_codigo_verificacion_presupuestos(conversacion_id, email):
     )
 
     try:
-        send_mail(
+        enviados = send_mail(
             subject="Código de verificación - Tienda",
             message=(
                 f"Tu código de verificación es: {codigo}\n\n"
@@ -250,6 +250,13 @@ def enviar_codigo_verificacion_presupuestos(conversacion_id, email):
             recipient_list=[email],
             fail_silently=False,
         )
+        if enviados != 1:
+            VerificacionEmailPresupuesto.objects.filter(
+                id=verificacion.id,
+            ).update(usado=True)
+            raise ValidationError(
+                "El servidor de correo no aceptó el envío del código. Intentá nuevamente."
+            )
 
     except Exception as error:
         print(
@@ -856,6 +863,8 @@ def generar_presupuesto(
         raise ValidationError("El nombre del cliente es obligatorio.")
 
     items_finales, resumen, total, prendas_db, variantes_map = _normalizar_y_validar_items_presupuesto(items)
+    if not items_finales:
+        raise ValidationError("No se puede crear un presupuesto sin productos.")
 
     conversacion = None
     if conversacion_id is not None:
@@ -1412,6 +1421,9 @@ def _resolver_consulta_total_productos(texto, conversacion_id=None):
             "cambiar", "cambiame", "cambiá", "cambia",
             "sacar", "sacame", "sacá", "saca",
             "quitar", "quitame", "quitá", "quita",
+            "añadir", "añadime", "añadí", "añade",
+            "agregar", "agregame", "agregá", "agrega",
+            "sumar", "sumame", "sumá", "suma",
             "eliminar", "eliminame", "eliminá", "elimina",
             "borrar", "borrame", "borrá", "borra",
             "presupuesto", "presupuestar", "cotizar", "cotizacion", "cotización", "propuesta",
@@ -1573,6 +1585,16 @@ def _resolver_consulta_total_productos(texto, conversacion_id=None):
             }
             for (pid, vid, t_fin), c in cantidades_por_item.items()
         ]
+        sel_prev = obtener_seleccion_informativa(conversacion_id)
+        if sel_prev and sel_prev.get("items"):
+            combinados = {}
+            for it_prev in sel_prev["items"]:
+                k = (it_prev.get("prenda_id"), it_prev.get("variante_id"), it_prev.get("talle") or "")
+                combinados[k] = dict(it_prev)
+            for it_new in items_guardar:
+                k = (it_new.get("prenda_id"), it_new.get("variante_id"), it_new.get("talle") or "")
+                combinados[k] = dict(it_new)
+            items_guardar = list(combinados.values())
         guardar_seleccion_informativa(conversacion_id, items_guardar)
 
     items_calculados = []
@@ -1616,6 +1638,52 @@ def resolver_consulta_catalogo_directa(mensaje, conversacion_id=None):
     texto = str(mensaje or "").strip()
     if not texto:
         return None
+
+    msg_norm_pre = texto.lower()
+
+    # -2. Despedidas frecuentes (no alteran estado ni arrastran palabras a búsquedas)
+    if re.search(
+        r"^(?:bueno[\s,]+eso\s+es\s+todo|eso\s+es\s+todo|nada\s+m[aá]s(?:[\s,]+gracias)?|"
+        r"muchas\s+gracias|gracias|hasta\s+luego|chau|adi[oó]s|nos\s+vemos)[!.\s]*$",
+        msg_norm_pre,
+    ):
+        return "¡Gracias por tu consulta! Si necesitás algo más, acá estoy. ¡Hasta luego!"
+
+    # -1. Intención explícita de iniciar un presupuesto nuevo
+    if re.search(
+        r"\b(?:otro\s+presupuesto\s+nuevo|presupuesto\s+nuevo|nuevo\s+presupuesto|"
+        r"(?:empezar|comenzar|iniciar|crear|armar|hacer)\s+(?:otro|un\s+nuevo)\s+presupuesto)\b",
+        msg_norm_pre,
+    ):
+        if conversacion_id:
+            conv_obj = Conversacion.objects.filter(id=conversacion_id).first()
+            if conv_obj:
+                pend = dict(conv_obj.datos_presupuesto_pendiente or {})
+                pend.pop("seleccion_informativa", None)
+                pend.pop("items", None)
+                pend.pop("datos_cliente", None)
+                conv_obj.datos_presupuesto_pendiente = pend
+                conv_obj.save(update_fields=["datos_presupuesto_pendiente"])
+        return (
+            "¡Claro! Podemos comenzar un presupuesto nuevo desde cero. "
+            "¿Qué productos y cantidades te gustaría agregar?"
+        )
+
+    # -0.5. Mostrar selección actual si el cliente la solicita explícitamente
+    if conversacion_id and re.search(
+        r"\b(?:mostrar|mostrame|ver|cu[aá]l\s+es)\s+(?:mi\s+)?selecci[oó]n(?:\s+actual)?\b",
+        msg_norm_pre,
+    ):
+        sel = obtener_seleccion_informativa(conversacion_id)
+        if not sel or not sel.get("productos"):
+            return "Tu selección actual está vacía. Contame qué productos querés agregar."
+        lineas = ["Tu selección actual es:\n"]
+        for it in sel["productos"]:
+            subtotal_fmt = _formatear_precio_ar(it["subtotal"])
+            talle_txt = f" (Talle {it['talle']})" if it.get("talle") else ""
+            lineas.append(f"- {it['cantidad']} x {it['nombre']}{talle_txt}: {subtotal_fmt}")
+        lineas.append(f"\n**Total:** {_formatear_precio_ar(sel['total'])}")
+        return "\n".join(lineas)
 
     # 0. Detección y cálculo directo de total para múltiples productos con cantidades
     res_total = _resolver_consulta_total_productos(texto, conversacion_id=conversacion_id)
@@ -1747,16 +1815,32 @@ def resolver_consulta_catalogo_directa(mensaje, conversacion_id=None):
                     if len(w) >= 3 and w not in stopwords_cat
                 ]
                 if tokens_extra:
-                    termino_busqueda = " ".join(tokens_extra)
+                    erratas_marcas = {
+                        "nick": "nike",
+                        "nyke": "nike",
+                        "adiddas": "adidas",
+                        "addidas": "adidas",
+                        "rebook": "reebok",
+                        "anslita": "ansilta",
+                    }
+                    tokens_corregidos = [erratas_marcas.get(t, t) for t in tokens_extra]
+                    termino_busqueda = " ".join(tokens_corregidos)
                     res = consultar_catalogo_para_agente(termino=termino_busqueda)
-                    if not res["encontrado"]:
+                    productos_filtrados = []
+                    if res["encontrado"]:
+                        for prod in res["productos"]:
+                            cat_prod = (prod.get("categoria") or "").lower()
+                            nom_prod = (prod.get("nombre") or "").lower()
+                            if cat_prod == cat_valor or (cat_valor == "calzado" and "zapatilla" in nom_prod):
+                                productos_filtrados.append(prod)
+                    if not productos_filtrados:
                         return (
                             f"En este momento no tenemos {cat_label} '{termino_busqueda}' disponibles en la tienda."
                         )
                     if conversacion_id:
-                        guardar_ultimo_catalogo_consultado(conversacion_id, termino_busqueda, res["productos"])
+                        guardar_ultimo_catalogo_consultado(conversacion_id, termino_busqueda, productos_filtrados)
                     return _formatear_respuesta_catalogo(
-                        res["productos"],
+                        productos_filtrados,
                         f"Estas son las opciones de {cat_label} ({termino_busqueda}) disponibles en la tienda:",
                     )
 
@@ -2023,6 +2107,11 @@ def resolver_respuesta_a_solicitud_pendiente(conversacion_id, mensaje):
         return None
 
     distribucion = _parsear_distribucion_talles(msg_norm, cantidad_total=cantidad_total, talles_disponibles=talles_disp)
+    if not distribucion and talles_disp:
+        for t_d in talles_disp:
+            if re.search(rf"\b{re.escape(str(t_d).lower())}\b", msg_norm.lower()):
+                distribucion = [{"talle": str(t_d), "cantidad": cantidad_total}]
+                break
     if not distribucion:
         # No fue una respuesta de talle. Puede ser una consulta nueva.
         return None
@@ -2055,6 +2144,58 @@ def resolver_respuesta_a_solicitud_pendiente(conversacion_id, mensaje):
 
     # Ejecutar la acción correspondiente
     limpiar_solicitud_pendiente_talle(conversacion_id)
+
+    if accion == "seleccionar_talle_para_presupuesto":
+        sel_act = obtener_seleccion_informativa(conversacion_id)
+        items_sel = list((sel_act or {}).get("items") or [])
+        nuevos_items_sel = []
+        reemplazado = False
+        for it_s in items_sel:
+            if not reemplazado and it_s.get("prenda_id") == prenda_id and not it_s.get("talle"):
+                for it_n in items_nuevos:
+                    nuevos_items_sel.append(it_n)
+                reemplazado = True
+            else:
+                nuevos_items_sel.append(it_s)
+        if not reemplazado:
+            nuevos_items_sel.extend(items_nuevos)
+        guardar_seleccion_informativa(conversacion_id, nuevos_items_sel)
+
+        # Verificar si queda otro producto en la selección sin talle obligatorio
+        for it_pend in nuevos_items_sel:
+            if not it_pend.get("talle"):
+                p_sig = Prenda.objects.filter(id=it_pend.get("prenda_id"), disponible=True).first()
+                if p_sig:
+                    talles_sig = [
+                        v.talle for v in p_sig.variantes.filter(disponible=True, stock__gt=0).order_by("id")
+                        if v.talle != "Único"
+                    ]
+                    if talles_sig:
+                        guardar_solicitud_pendiente_talle(
+                            conversacion_id,
+                            prenda_id=p_sig.id,
+                            cantidad=it_pend.get("cantidad", 1),
+                            accion="seleccionar_talle_para_presupuesto",
+                            talles_disponibles=talles_sig,
+                        )
+                        t_sel_str = ", ".join(f"{x['cantidad']} x talle {x['talle']}" for x in items_nuevos)
+                        return {
+                            "exito": True,
+                            "mensaje": (
+                                f"Perfecto, registré '{prenda.nombre}' ({t_sel_str}).\n"
+                                f"Ahora indicame qué talle necesitás para '{p_sig.nombre}'. "
+                                f"Talles disponibles: {', '.join(talles_sig)}."
+                            ),
+                        }
+
+        res_prep = guardar_presupuesto_pendiente(conversacion_id, nuevos_items_sel)
+        lineas_p = ["¡Perfecto! Preparé tu propuesta de presupuesto con todos los productos seleccionados:\n"]
+        for it in res_prep.get("productos", []):
+            t_lbl = f" (Talle {it['talle']})" if it.get("talle") and it["talle"] != "Único" else ""
+            lineas_p.append(f"- {it['cantidad']} x {it['nombre']}{t_lbl}: {_formatear_precio_ar(it['subtotal'])}")
+        lineas_p.append(f"\n**Total: {_formatear_precio_ar(res_prep['total'])}**")
+        lineas_p.append("\nSi estás de acuerdo, indicame tu nombre, apellido y correo electrónico o respondé **CONFIRMAR PRESUPUESTO** para registrarlo.")
+        return {"exito": True, "mensaje": "\n".join(lineas_p)}
 
     if accion == "preparar":
         try:
@@ -2566,9 +2707,19 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
         if p_nom_lower in msg_norm or any(w in msg_norm for w in palabras_clave):
             prendas_coincidentes.append((p, it))
 
+    if len(prendas_coincidentes) > 1:
+        exactas = [(p, it) for p, it in prendas_coincidentes if p.nombre.lower() in msg_norm]
+        if len(exactas) == 1:
+            prendas_coincidentes = exactas
+
     # También identificar mención de prenda fuera de items_base (ej: para agregar nueva prenda)
     prenda_nueva_catalogo = None
-    if not prendas_coincidentes:
+    ids_items_base = {it.get("prenda_id") for it in items_base}
+    for p_cand in Prenda.objects.filter(disponible=True):
+        if p_cand.id not in ids_items_base and p_cand.nombre.lower() in msg_norm:
+            prenda_nueva_catalogo = p_cand
+            break
+    if not prenda_nueva_catalogo and not prendas_coincidentes:
         for p_cand in Prenda.objects.filter(disponible=True):
             p_nom_l = p_cand.nombre.lower()
             pal_cand = [
@@ -2657,7 +2808,7 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
         m_color = re.search(r"\b(?:cambi[aá](?:r|me)?|pasar|pasame)\s+(?:el\s+)?color\s+(?:a\s+)?([a-zA-ZáéíóúñÁÉÍÓÚÑ]+)\b", msg_norm)
         if m_color:
             nuevo_color = m_color.group(1).strip()
-            if item_match:
+            if item_match and not (prenda_nueva_catalogo and prenda_nueva_catalogo.id != item_match.get("prenda_id")):
                 nueva_cantidad = item_match.get("cantidad", 1)
 
     # Caso 0d: Cambio parcial de talle (requiere cantidad explícita 'una'/'1' o sintaxis 'M por L')
@@ -2719,7 +2870,7 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
                 items_modificacion_multiples = mods_all
             else:
                 nuevo_talle = t_dest
-                if item_match:
+                if item_match and not (prenda_nueva_catalogo and prenda_nueva_catalogo.id != item_match.get("prenda_id")):
                     nueva_cantidad = item_match.get("cantidad", 1)
 
     # Caso 1: Sacar / Quitar / Eliminar / Restar
@@ -2749,7 +2900,7 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
     # Caso 3: Agregar / Sumar (ej: "agregá 1 remera aeris", "agregá dos remeras talle S", "agregá una")
     if not items_modificacion_multiples and nueva_cantidad is None and nuevo_talle is None and nuevo_color is None:
         m_sumar = re.search(
-            r"\b(?:agregar|agregame|agregá|agrega|sumar|sumame|sumá|suma)\s+(\d+|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)?\b",
+            r"\b(?:agregar|agregame|agregá|agrega|añadir|añadime|añadí|añade|sumar|sumame|sumá|suma)\s+(\d+|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)?\b",
             msg_norm,
         )
         if m_sumar:
@@ -2762,7 +2913,7 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
                 item_match = None
                 target_prenda_id = None
 
-            if item_match:
+            if item_match and not (prenda_nueva_catalogo and prenda_nueva_catalogo.id != item_match.get("prenda_id")):
                 if talle_en_msg and (item_match.get("talle") or "").upper() != talle_en_msg:
                     # El cliente pide agregar un talle distinto del mismo producto -> crear línea nueva sin tocar el existente
                     items_modificacion_multiples = [
@@ -2779,7 +2930,7 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
                     ]
                 elif len(talles_cand) == 1 and talles_cand[0] == "Único":
                     nueva_cantidad = cant_delta
-                elif talles_cand:
+                elif talles_cand and not (sel_inf and not (conversacion.datos_presupuesto_pendiente or {}).get("items")):
                     guardar_solicitud_pendiente_talle(
                         conversacion_id,
                         prenda_id=target_prenda_id,
@@ -2794,6 +2945,8 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
                             f"¿Qué talle necesitás? Talles disponibles: {', '.join(talles_cand)}."
                         ),
                     }
+                else:
+                    nueva_cantidad = cant_delta
             else:
                 # Si no se nombró producto en el mensaje, buscar en el último catálogo consultado
                 ult_cat = obtener_ultimo_catalogo_consultado(conversacion_id)
@@ -2811,7 +2964,7 @@ def interpretar_y_aplicar_modificacion(conversacion_id, mensaje):
                             elif len(talles_cand) == 1 and talles_cand[0] == "Único":
                                 target_prenda_id = p_obj_cand.id
                                 nueva_cantidad = cant_delta or 1
-                            elif talles_cand:
+                            elif talles_cand and not (sel_inf and not (conversacion.datos_presupuesto_pendiente or {}).get("items")):
                                 guardar_solicitud_pendiente_talle(
                                     conversacion_id,
                                     prenda_id=p_obj_cand.id,

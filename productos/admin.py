@@ -1,5 +1,12 @@
 from django.contrib import admin
-from .models import Prenda, Pedido, DetallePedido, VariantePrenda
+from .models import Prenda, Pedido, DetallePedido, VariantePrenda, ImagenPrenda
+
+
+class ImagenPrendaInline(admin.TabularInline):
+    model = ImagenPrenda
+    extra = 1
+    max_num = 2
+    fields = ("imagen", "orden")
 from django.db import transaction
 from django.core.exceptions import ValidationError
 
@@ -28,7 +35,7 @@ class PrendaAdmin(admin.ModelAdmin):
     readonly_fields = ("stock",)
     list_per_page = 25
     ordering = ("nombre",)
-    inlines = [VariantePrendaInline]
+    inlines = [VariantePrendaInline, ImagenPrendaInline]
 
     def resumen_talles(self, obj):
         variantes = obj.variantes.filter(disponible=True)

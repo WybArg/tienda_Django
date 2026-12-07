@@ -286,13 +286,104 @@ def lista_prendas(request):
 
 
 
+def _obtener_url_imagen_recortada(image_field):
+    """
+    Genera y devuelve la URL de una versión recortada (sin márgenes vacíos)
+    para visualización en galería, preservando intacto el archivo original.
+    """
+    if not image_field:
+        return ""
+    try:
+        orig_path = image_field.path
+    except Exception:
+        return image_field.url
+
+    import os
+    from django.conf import settings
+    from PIL import Image, ImageChops
+
+    if not os.path.exists(orig_path):
+        return image_field.url
+
+    rel_dir = os.path.join("prendas", "recortes")
+    dest_dir = os.path.join(settings.MEDIA_ROOT, rel_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    base_name = os.path.basename(orig_path)
+    stem, ext = os.path.splitext(base_name)
+    dest_name = f"{stem}_crop{ext or '.png'}"
+    dest_path = os.path.join(dest_dir, dest_name)
+    dest_url = f"{settings.MEDIA_URL.rstrip('/')}/prendas/recortes/{dest_name}"
+
+    if os.path.exists(dest_path) and os.path.getmtime(dest_path) >= os.path.getmtime(orig_path):
+        return dest_url
+
+    try:
+        with Image.open(orig_path) as im:
+            w, h = im.size
+            if w < 20 or h < 20:
+                return image_field.url
+
+            bbox = None
+            if im.mode in ("RGBA", "LA") or ("transparency" in im.info):
+                rgba = im.convert("RGBA")
+                alpha = rgba.getchannel("A")
+                if alpha.getextrema()[0] < 245:
+                    bbox = alpha.point(lambda a: 255 if a > 12 else 0).getbbox()
+
+            if bbox is None:
+                rgb = im.convert("RGB")
+                bg = Image.new("RGB", (w, h), rgb.getpixel((0, 0)))
+                diff = ImageChops.difference(rgb, bg).convert("L")
+                bbox = diff.point(lambda p: 255 if p > 20 else 0).getbbox()
+
+            if not bbox:
+                return image_field.url
+
+            cw = bbox[2] - bbox[0]
+            ch = bbox[3] - bbox[1]
+            # Si ya ocupa >= 88% en ambos ejes, conservar original
+            if cw >= w * 0.88 and ch >= h * 0.88:
+                return image_field.url
+
+            pad_x = int(cw * 0.06)
+            pad_y = int(ch * 0.06)
+            x0 = max(0, bbox[0] - pad_x)
+            y0 = max(0, bbox[1] - pad_y)
+            x1 = min(w, bbox[2] + pad_x)
+            y1 = min(h, bbox[3] + pad_y)
+
+            recorte = im.crop((x0, y0, x1, y1))
+            recorte.save(dest_path)
+            return dest_url
+    except Exception:
+        return image_field.url
+
+
 def detalle_prenda(request, id):
-    prenda = get_object_or_404(Prenda, id=id)
+    prenda = get_object_or_404(
+        Prenda.objects.prefetch_related("imagenes_adicionales"),
+        id=id,
+    )
     variantes = prenda.variantes.filter(disponible=True).order_by("id")
+
+    imagenes_galeria = []
+    if prenda.imagen:
+        imagenes_galeria.append({
+            "url": prenda.imagen.url,
+            "alt": prenda.nombre,
+        })
+    for idx, img_extra in enumerate(prenda.imagenes_adicionales.all()[:2], start=2):
+        if img_extra.imagen:
+            imagenes_galeria.append({
+                "url": img_extra.imagen.url,
+                "alt": f"{prenda.nombre} - vista {idx}",
+            })
 
     return render(request, "productos/detalle_prenda.html", {
         "prenda": prenda,
         "variantes": variantes,
+        "imagenes_galeria": imagenes_galeria,
     })
 
 

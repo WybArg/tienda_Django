@@ -828,16 +828,27 @@ def descargar_presupuesto_pdf(request, presupuesto_id):
         fecha_expiracion__gt=timezone.now(),
     ).order_by("-fecha_expiracion").first()
 
-    if verificacion is None:
-        return JsonResponse(
-            {"error": "Tu autorización venció. Verificá nuevamente tu correo."},
-            status=403,
+    if verificacion is not None:
+        presupuesto = Presupuesto.objects.filter(
+            id=presupuesto_id,
+            email_cliente__iexact=verificacion.email,
+        ).first()
+    else:
+        # Flujo A: permitir descarga directa del presupuesto actual de la misma sesión
+        presupuesto = (
+            Presupuesto.objects.filter(
+                id=presupuesto_id,
+                conversacion__session_key=session_key,
+            )
+            .exclude(nombre_cliente="")
+            .exclude(email_cliente="")
+            .first()
         )
-
-    presupuesto = Presupuesto.objects.filter(
-        id=presupuesto_id,
-        email_cliente__iexact=verificacion.email,
-    ).first()
+        if presupuesto is None:
+            return JsonResponse(
+                {"error": "Tu autorización venció. Verificá nuevamente tu correo."},
+                status=403,
+            )
 
     if presupuesto is None:
         return JsonResponse(

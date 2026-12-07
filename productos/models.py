@@ -43,6 +43,40 @@ class Prenda(models.Model):
         return total_variantes
 
 
+class ImagenPrenda(models.Model):
+    """Fotografías adicionales (hasta 2) para la galería del producto."""
+
+    prenda = models.ForeignKey(
+        Prenda,
+        on_delete=models.CASCADE,
+        related_name="imagenes_adicionales",
+    )
+    imagen = models.ImageField(upload_to="prendas/galeria/")
+    orden = models.PositiveSmallIntegerField(default=1)
+
+    class Meta:
+        ordering = ["orden", "id"]
+        verbose_name = "Imagen adicional"
+        verbose_name_plural = "Imágenes adicionales"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        if self.prenda_id:
+            existentes = self.prenda.imagenes_adicionales.exclude(pk=self.pk).count()
+            if existentes >= 2:
+                raise ValidationError(
+                    "Cada producto puede tener como máximo 2 fotografías adicionales (3 en total)."
+                )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Imagen {self.orden} de {self.prenda.nombre}"
+
+
 class VariantePrenda(models.Model):
     prenda = models.ForeignKey(
         Prenda,

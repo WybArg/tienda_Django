@@ -2571,3 +2571,65 @@ class CheckoutPedidosTallesFase3Test(TestCase):
 
 
 
+
+
+class GaleriaImagenesProductoTests(TestCase):
+    """Tests para la galería de 1 a 3 fotografías por producto."""
+
+    def _crear_imagen_prueba(self, nombre="test.png"):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        # PNG 1x1 válido mínimo
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00"
+            b"\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        return SimpleUploadedFile(nombre, png_bytes, content_type="image/png")
+
+    def setUp(self):
+        from productos.models import Prenda
+        self.prenda = Prenda.objects.create(
+            nombre="Zapatilla Galería",
+            precio=150000,
+            stock=5,
+            categoria="calzado",
+            disponible=True,
+            imagen=self._crear_imagen_prueba("principal.png"),
+        )
+
+    def test_01_producto_una_sola_fotografia_sin_miniaturas(self):
+        from django.urls import reverse
+        resp = self.client.get(reverse("detalle_prenda", args=[self.prenda.id]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'id="galeria-imagen-principal"')
+        self.assertNotContains(resp, 'class="galeria-miniaturas"')
+
+    def test_02_y_03_producto_con_dos_y_tres_fotografias(self):
+        from django.urls import reverse
+        from productos.models import ImagenPrenda
+        ImagenPrenda.objects.create(prenda=self.prenda, imagen=self._crear_imagen_prueba("extra1.png"), orden=1)
+        resp2 = self.client.get(reverse("detalle_prenda", args=[self.prenda.id]))
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(len(resp2.context["imagenes_galeria"]), 2)
+        self.assertContains(resp2, 'class="galeria-miniaturas"')
+
+        ImagenPrenda.objects.create(prenda=self.prenda, imagen=self._crear_imagen_prueba("extra2.png"), orden=2)
+        resp3 = self.client.get(reverse("detalle_prenda", args=[self.prenda.id]))
+        self.assertEqual(resp3.status_code, 200)
+        self.assertEqual(len(resp3.context["imagenes_galeria"]), 3)
+
+    def test_04_rechazo_cuarta_fotografia(self):
+        from django.core.exceptions import ValidationError
+        from productos.models import ImagenPrenda
+        ImagenPrenda.objects.create(prenda=self.prenda, imagen=self._crear_imagen_prueba("e1.png"), orden=1)
+        ImagenPrenda.objects.create(prenda=self.prenda, imagen=self._crear_imagen_prueba("e2.png"), orden=2)
+        with self.assertRaises(ValidationError):
+            ImagenPrenda.objects.create(prenda=self.prenda, imagen=self._crear_imagen_prueba("e3.png"), orden=3)
+
+    def test_05_producto_sin_imagenes_muestra_fallback(self):
+        from django.urls import reverse
+        from productos.models import Prenda
+        p_sin = Prenda.objects.create(nombre="Sin Foto", precio=1000, stock=1, categoria="otros", disponible=True)
+        resp = self.client.get(reverse("detalle_prenda", args=[p_sin.id]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Imagen no disponible")
